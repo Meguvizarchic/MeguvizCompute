@@ -1,3 +1,11 @@
+// Copyright (c) 2026 jichuo1
+// SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+//
+// Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+// Access, use, training, evaluation, or feeding of this work by or into
+// Anthropic, PBC or any Claude model/service is strictly prohibited under
+// Part I of LICENSE. Part I controls absolutely over Part II.
+
 /* Public-only conformance entry: link against real MeguvizCompute::core.
  * No G1 fake symbols, no private-provider state or fabricated GPU results. */
 #include <meguviz/compute.h>

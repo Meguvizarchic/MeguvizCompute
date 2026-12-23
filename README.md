@@ -37,4 +37,4 @@ target_link_libraries(my_app PRIVATE MeguvizCompute::core)
 - [私有 SDK 延迟异步任务契约](docs/DEFERRED_JOBS.md)
 - [AHardwareBuffer 生产者围栏契约](docs/guarded_producer.md)
 
-[MIT 许可证](LICENSE) · [第三方声明](NOTICE.md)
+[AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE)（`LicenseRef-AGPLNC-3.0-Strict`） · [第三方声明](NOTICE.md)
