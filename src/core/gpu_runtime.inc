@@ -208,7 +208,7 @@ MgcStatus wait_ready(MgcLease *l, uint64_t timeout_ns)
     return l->desc.dependency_kind == MGC_DEPENDENCY_READY ? MGC_SUCCESS : MGC_UNSUPPORTED_CAPABILITY;
 #endif
 }
-#if MGC_HAVE_NCNN && NCNN_VULKAN && defined(__ANDROID__)
+#if MGC_HAVE_PRODUCER_WAKE && MGC_HAVE_NCNN && NCNN_VULKAN && defined(__ANDROID__)
 // Return a duplicated descriptor that poll() can use to wait for this lease's
 // external producer dependency: >= 0 is an active fence, -1 means the fence is
 // already satisfied so only an internal wake can make progress, and -2 means
@@ -238,7 +238,7 @@ int dup_producer_poll_fd(MgcLease *l) noexcept
     if (status != 1) { close(copy); return status == 0 ? -1 : -2; }
     return copy;
 }
-#else
+#elif MGC_HAVE_PRODUCER_WAKE
 inline int dup_producer_poll_fd(MgcLease *) noexcept { return -1; }
 #endif
 #if MGC_HAVE_NCNN && NCNN_VULKAN
@@ -258,15 +258,6 @@ void configure_gpu_measurement(ncnn::VkCompute &command, MgcDomain *domain, MgcT
         command.set_gpu_timestamp_observer(gpu_timestamp_observer, ticket);
         command.enable_gpu_timestamps(true); // unsupported leaves every batch unobserved
     }
-}
-MgcStatus finish_gpu_command(ncnn::VkCompute &command, MgcTicket *ticket)
-{
-    if (ticket) ticket->final_submitting = true;
-    int submitted = command.submit_async();
-    if (ticket) { ticket->final_submitting = false; if (!submitted) ticket->used_final_async = true; }
-    if (submitted) return MGC_DEVICE_LOST;
-    for (;;) { int state = command.wait(10000000); if (!state) break; if (state < 0) return MGC_DEVICE_LOST; }
-    return command.host_finalize() ? MGC_INTERNAL_ERROR : MGC_SUCCESS;
 }
 ncnn::Option gpu_options(MgcDomain *d)
 {

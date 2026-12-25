@@ -56,9 +56,10 @@ inline int sync_file_probe(int fd) noexcept {
 
 /* fd is borrowed. -1 is already satisfied; 0 means confirmed successful
  * sync-file, 1 poll timeout, 2 readiness observed but status ioctl interrupted
- * through deadline, negative invalid/error/unverifiable status. Poll and
- * interrupted status ioctls share the caller's original deadline. Return 2 is
- * NOT proof of a successful fence and MUST NOT be passed on as completed. */
+ * through deadline, -2 negative kernel error status (including when poll raises
+ * POLLERR without POLLNVAL; POLLERR can never return 0), -1 invalid/unverifiable.
+ * Poll and interrupted status ioctls share the caller's original deadline. Return
+ * 2 is NOT proof of a successful fence and MUST NOT be passed on as completed. */
 template<class Now, class Poll, class Ioctl>
 int sync_file_wait_impl(int fd, int timeout_ms, Now now, Poll poll_once, Ioctl inspect) noexcept {
     if (fd < -1 || timeout_ms < -1) return -1;
@@ -70,13 +71,15 @@ int sync_file_wait_impl(int fd, int timeout_ms, Now now, Poll poll_once, Ioctl i
         pollfd p{fd, POLLIN, 0};
         const int rc = poll_once(&p, 1, remaining);
         if (rc > 0) {
-            if (!(p.revents & POLLIN) || (p.revents & (POLLERR | POLLNVAL))) return -1;
+            if (p.revents & POLLNVAL) return -1;
+            const bool poll_err = (p.revents & POLLERR) != 0;
+            if (!(p.revents & POLLIN) && !poll_err) return -1;
             for (;;) {
                 sync_file_info info{};
                 const int result = inspect(fd, SYNC_IOC_FILE_INFO, &info);
-                if (result == 0) return info.status == 1 ? 0 : info.status < 0 ? -2 : -1;
+                if (result == 0) return info.status < 0 ? -2 : (!poll_err && info.status == 1) ? 0 : -1;
                 if (errno == EINTR) {
-                    if (timeout_ms >= 0 && now() >= deadline) return 2;
+                    if (timeout_ms >= 0 && now() >= deadline) return poll_err ? -1 : 2;
                     continue;
                 }
                 if (errno != ENOTTY) return -1;
@@ -88,9 +91,9 @@ int sync_file_wait_impl(int fd, int timeout_ms, Now now, Poll poll_once, Ioctl i
                 const int result = inspect(fd, legacy_info_ioctl, &info);
                 if (result == 0)
                     return info.header.length < sizeof(info.header) || info.header.length > sizeof(info) ? -1 :
-                        info.header.status == 1 ? 0 : info.header.status < 0 ? -2 : -1;
+                        info.header.status < 0 ? -2 : (!poll_err && info.header.status == 1) ? 0 : -1;
                 if (errno != EINTR) return -1;
-                if (timeout_ms >= 0 && now() >= deadline) return 2;
+                if (timeout_ms >= 0 && now() >= deadline) return poll_err ? -1 : 2;
             }
         }
         if (!rc) return 1;

@@ -47,7 +47,6 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <cerrno>
-#include "fence_wait.hpp"
 #include "sync_file_wait.hpp"
 #endif
 #if MGC_HAVE_NCNN
@@ -910,7 +909,6 @@ MgcStatus run_operation(MgcTicket *t)
                 ncnn::Mat input(static_cast<int>(st.count));
                 if (input.empty())
                     return MGC_OUT_OF_MEMORY;
-                input.fill(0.f);
                 std::memcpy(input.data, src, static_cast<size_t>(d.byte_count));
                 auto ex = net.create_extractor();
                 if (ex.input("in0", input))
@@ -1008,7 +1006,7 @@ struct ProducerGateResult {
 // ticket contributes a duplicated fence descriptor so the worker can block on
 // the kernel fence instead of a timer. Resource locks are taken only inside
 // the probe helpers; the caller must not hold the session lock.
-ProducerGateResult probe_producer_gate(MgcTicket *t, std::vector<int> &poll_fds) noexcept
+ProducerGateResult probe_producer_gate(MgcTicket *t, [[maybe_unused]] std::vector<int> &poll_fds) noexcept
 {
     ProducerGateResult result;
     result.status = MGC_CANCELLED;
@@ -1573,9 +1571,13 @@ extern "C"
             *out = r;
             return MGC_SUCCESS;
         }
-        catch (...)
+        catch (const std::bad_alloc &)
         {
             return MGC_OUT_OF_MEMORY;
+        }
+        catch (...)
+        {
+            return MGC_INTERNAL_ERROR;
         }
     }
     void mgc_runtime_retain(MgcRuntime *r)
@@ -1752,13 +1754,17 @@ extern "C"
     { if (!d) return MGC_INVALID_ARGUMENT; if (measurement_flags & ~MGC_MEASURE_GPU_TIMESTAMPS) return MGC_UNSUPPORTED_ABI; d->measurement_flags = measurement_flags; return MGC_SUCCESS; }
     MgcStatus mgc_runtime_allocation_stats(MgcRuntime *r, MgcAllocationStats *out)
     {
-        if (!r) return MGC_INVALID_ARGUMENT; std::lock_guard<std::mutex> lock(r->mutex);
+        if (!r || !out)
+            return MGC_INVALID_ARGUMENT;
+        std::lock_guard<std::mutex> lock(r->mutex);
         auto stats = r->allocation_stats; stats.header = MGC_HEADER_INIT(MgcAllocationStats);
         return output_struct(out, &stats, sizeof(stats), sizeof(MgcHeader));
     }
     MgcStatus mgc_domain_allocation_stats(MgcDomain *d, MgcAllocationStats *out)
     {
-        if (!d) return MGC_INVALID_ARGUMENT; std::lock_guard<std::mutex> lock(d->runtime->mutex);
+        if (!d || !out)
+            return MGC_INVALID_ARGUMENT;
+        std::lock_guard<std::mutex> lock(d->runtime->mutex);
         auto stats = d->allocation_stats; stats.header = MGC_HEADER_INIT(MgcAllocationStats); stats.domain_id = d->id;
         return output_struct(out, &stats, sizeof(stats), sizeof(MgcHeader));
     }
@@ -1801,7 +1807,7 @@ extern "C"
                 v.advertised = family < count && queues[family].timestampValidBits > 0 && queues[family].timestampValidBits <= 64;
                 v.enabled = v.advertised && (d->measurement_flags.load() & MGC_MEASURE_GPU_TIMESTAMPS);
                 if (v.enabled) v.probe_result = v.reason = d->timestamp_probe.load();
-            } catch (...) { return MGC_OUT_OF_MEMORY; }
+            } catch (const std::bad_alloc &) { return MGC_OUT_OF_MEMORY; } catch (...) { return MGC_INTERNAL_ERROR; }
         }
         if (feature == MGC_CAP_VULKAN_COMPUTE && d->device)
         {
@@ -1960,9 +1966,13 @@ extern "C"
             *out = res.release();
             return MGC_SUCCESS;
         }
-        catch (...)
+        catch (const std::bad_alloc &)
         {
             return MGC_OUT_OF_MEMORY;
+        }
+        catch (...)
+        {
+            return MGC_INTERNAL_ERROR;
         }
     }
     MgcStatus mgc_resource_create(MgcDomain *d, const MgcResourceDesc *input, MgcResource **out)
@@ -1986,7 +1996,7 @@ extern "C"
         status = resource_create_impl(d, input, &v, out);
         if (status != MGC_SUCCESS) {
             try { v.release(v.context); }
-            catch (...) { return MGC_INTERNAL_ERROR; }
+            catch (...) {}
         }
         return status;
     }
@@ -2113,9 +2123,13 @@ extern "C"
             *out = lease.release();
             return MGC_SUCCESS;
         }
-        catch (...)
+        catch (const std::bad_alloc &)
         {
             return MGC_OUT_OF_MEMORY;
+        }
+        catch (...)
+        {
+            return MGC_INTERNAL_ERROR;
         }
     }
     void mgc_lease_retain(MgcLease *l)
@@ -2263,9 +2277,13 @@ extern "C"
             *out = s.release();
             return MGC_SUCCESS;
         }
-        catch (...)
+        catch (const std::bad_alloc &)
         {
             return MGC_OUT_OF_MEMORY;
+        }
+        catch (...)
+        {
+            return MGC_INTERNAL_ERROR;
         }
     }
     MgcStatus mgc_session_close(MgcSession *s)

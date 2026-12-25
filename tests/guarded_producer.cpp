@@ -55,5 +55,27 @@ int main() {
     state = 2; CHECK(sync_file_probe_impl(11, ioctl_fn) == -2);
     state = 3; calls = 0; CHECK(sync_file_probe_impl(11, ioctl_fn) == 0 && calls == 2);
     state = 4; CHECK(sync_file_probe_impl(11, ioctl_fn) == -1);
+    auto now_fn = [] { return std::chrono::steady_clock::now(); };
+    short revents = POLLERR;
+    auto poll_fn = [&](pollfd *p, int, int) { p->revents = revents; return 1; };
+    state = 2; calls = 0; CHECK(sync_file_wait_impl(11, 10, now_fn, poll_fn, ioctl_fn) == -2 && calls == 1);
+    state = 1; calls = 0; CHECK(sync_file_wait_impl(11, 10, now_fn, poll_fn, ioctl_fn) == -1 && calls == 1);
+    state = 3; calls = 0; CHECK(sync_file_wait_impl(11, 10, now_fn, poll_fn, ioctl_fn) == -1 && calls == 2);
+    auto legacy_err_ioctl = [&](int, unsigned long request, void *data) {
+        ++calls;
+        if (request == SYNC_IOC_FILE_INFO) { errno = ENOTTY; return -1; }
+        auto *legacy = static_cast<legacy_fence_buffer *>(data);
+        legacy->header.status = -EIO; return 0;
+    };
+    calls = 0; CHECK(sync_file_wait_impl(11, 10, now_fn, poll_fn, legacy_err_ioctl) == -2 && calls == 2);
+    auto eintr_ioctl = [&](int, unsigned long, void *) { errno = EINTR; return -1; };
+    CHECK(sync_file_wait_impl(11, 0, now_fn, poll_fn, eintr_ioctl) == -1);
+    revents = POLLIN | POLLERR;
+    state = 2; calls = 0; CHECK(sync_file_wait_impl(11, 10, now_fn, poll_fn, ioctl_fn) == -2 && calls == 1);
+    state = 1; calls = 0; CHECK(sync_file_wait_impl(11, 10, now_fn, poll_fn, ioctl_fn) == -1 && calls == 1);
+    revents = POLLNVAL;
+    state = 2; calls = 0; CHECK(sync_file_wait_impl(11, 10, now_fn, poll_fn, ioctl_fn) == -1 && calls == 0);
+    revents = POLLIN;
+    state = 1; calls = 0; CHECK(sync_file_wait_impl(11, 10, now_fn, poll_fn, ioctl_fn) == 0 && calls == 1);
     std::puts("PASS guarded generation, content gate, and actual sync-file status probe");
 }

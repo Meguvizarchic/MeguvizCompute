@@ -66,7 +66,7 @@ def main():
     configure = [CMAKE, '-S', ROOT, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
                  '-DCMAKE_TOOLCHAIN_FILE='+str(NDK/'build/cmake/android.toolchain.cmake'),
                  '-DANDROID_ABI=x86_64', '-DANDROID_PLATFORM=android-27', '-DANDROID_STL=c++_static',
-                 '-DMGC_WITH_NCNN=ON', '-DMGC_VULKAN=OFF', '-DMGC_NCNN_SOURCE='+str(ROOT.parent/'dependencies/ncnn'),
+                 '-DMGC_WITH_NCNN=ON', '-DMGC_VULKAN=OFF', '-DMGC_NCNN_SOURCE='+str(ROOT.parent/'dependencies/ncnn-meguviz'),
                  '-DNCNN_AVX=OFF', '-DNCNN_AVX2=OFF', '-DNCNN_AVX512=OFF', '-DNCNN_XOP=OFF',
                  '-DNCNN_FMA=OFF', '-DNCNN_F16C=OFF', '-DNCNN_RUNTIME_CPU=OFF']
     run('configure', configure)
