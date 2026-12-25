@@ -4,17 +4,19 @@
 
 面向 C/C++ 应用的计算库（当前版本 `1.2.2`），提供 CPU 与 Vulkan 后端、有界异步任务和 Android `AHardwareBuffer` 硬件缓冲互操作。
 
-- 通过资源（`MgcResource`）和读写租约（`MgcLease`）管理缓冲区生命周期，任务完成后再复用输入与输出。
-- 内建字节拷贝、归一化、ReLU、RGB8 缩放与 Float32 张量统计算子，并提供统一 `ncnn` 计算与离线 `MgcShaderpack` 运行时加载入口。
-- Android 工程可按设备能力导入或分配 `AHardwareBuffer`，通过同步围栏在外部生产/消费方与 Compute 之间安全交接。
+- 通过资源（`MgcResource`）和读写租约（`MgcLease`）管理缓冲区生命周期，任务完成后再复用输入与输出；支持纯 CPU 参考模式（`-DMGC_WITH_NCNN=OFF`）独立构建与测试。
+- 内建字节拷贝、归一化、ReLU、RGB8 缩放与 Float32 张量统计算子（Vulkan 核声明 `local_size_*_id=233..235` 适配变长 subgroup），并提供统一 `ncnn` 计算与带查询缓存的离线 `MgcShaderpack` 运行时加载入口。
+- 默认保持宿主通用高性能（非 Android `ncnn` 构建默认开启 `MGC_HOST_OPENMP=ON`），同时支持按清单裁剪算子及按需关闭 `INT8`/`BF16`/权重量化/C API/辅助像素接口以配合上层组合瘦身。
+- Android 工程可按设备能力导入或分配 `AHardwareBuffer`，通过复用的受控命令池与同步围栏在外部生产/消费方与 Compute 之间安全交接（`VK_ERROR_DEVICE_LOST` 严格 fail-closed 传播）。
 
 ## 快速开始
 
-需要 CMake `3.31+` 与 C++17 工具链。先构建纯 CPU 参考版本：
+需要 CMake `3.31+` 与 C++17 工具链（附 Linux Debug/Release GitHub Actions 主机 CI 与跨平台 Android SDK 校验脚本）。先构建纯 CPU 参考版本：
 
 ```sh
-cmake -S . -B build/reference -DCMAKE_BUILD_TYPE=Release -DMGC_WITH_NCNN=OFF
+cmake -S . -B build/reference -DCMAKE_BUILD_TYPE=Release -DMGC_WITH_NCNN=OFF -DMGC_VULKAN=OFF
 cmake --build build/reference --config Release
+ctest --test-dir build/reference --output-on-failure
 cmake --install build/reference --config Release --prefix ./sdk
 ```
 
@@ -36,6 +38,7 @@ target_link_libraries(my_app PRIVATE MeguvizCompute::core)
 - [私有 SDK 域拥有者契约](docs/DOMAIN_OWNERS.md)
 - [私有 SDK 延迟异步任务契约](docs/DEFERRED_JOBS.md)
 - [AHardwareBuffer 生产者围栏契约](docs/guarded_producer.md)
+- [当前状态与验证边界](STATUS.json)
 
 [AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE)（`LicenseRef-AGPLNC-3.0-Strict`） · [第三方声明](NOTICE.md)
 

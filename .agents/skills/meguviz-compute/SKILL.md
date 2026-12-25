@@ -104,14 +104,15 @@ mgc_runtime_release(rt);
 ## 第 4 阶段：验证与交付清单
 
 1. **消费方验证**：先运行接入工程原有的编译与单测，对同一组输入执行迁移前后的输出比对，确认数值与资源计数无泄漏。
-2. **本库源码自检**：在 `MeguvizCompute` 源码根目录按当前配置运行对应验证预设：
-   - **CPU 参考版本（Windows）**：
+2. **本库源码自检**：在 `MeguvizCompute` 源码根目录按当前平台与配置运行对应验证：
+   - **纯 CPU 参考版本（Linux / macOS / Windows 通用）**：
      ```sh
-     cmake --preset windows-reference
-     cmake --build --preset windows-reference
-     ctest --preset windows-reference --no-tests=error -R "^(public_c_copy|external_host|deferred_host_lifecycle)$"
+     cmake -S . -B build/host-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DMGC_WITH_NCNN=OFF -DMGC_VULKAN=OFF -DMGC_BUILD_TESTS=ON
+     cmake --build build/host-cpu
+     ctest --test-dir build/host-cpu --output-on-failure
      ```
-   - **完整开发 SDK 验证（含 `ncnn` 安装与消费方反向校验）**：运行 `python tools/verify_development_sdk.py --preset windows-cpu`（或 `--preset windows-reference`）。
-   - **Android 交叉构建与 ELF 检查**：运行 `python tools/verify_android_sdk.py --abi arm64`（或 `v7`），再在真实设备上补充 `AHardwareBuffer`、同步围栏与设备丢失恢复测试。
+     Windows 端也可直接使用预设 `cmake --preset windows-reference && cmake --build --preset windows-reference && ctest --preset windows-reference --no-tests=error`。
+   - **完整开发 SDK 验证（Windows，含 `ncnn` 安装与消费方反向校验）**：运行 `python tools/verify_development_sdk.py --preset windows-cpu`（或 `--preset windows-reference`）。
+   - **Android 交叉构建与 ELF 检查（跨平台 Linux / macOS / Windows）**：运行 `python3 tools/verify_android_sdk.py --abi arm64`（或 `v7`，支持 `--sdk`/`--ndk`/`--cmake` 覆盖），再在真实设备上补充 `AHardwareBuffer`、同步围栏与设备丢失恢复测试。
 3. **失败与回退核对**：确认 `MGC_BUSY`、`MGC_TIMEOUT`、`MGC_DEVICE_LOST` 分支均能正确保留资源不崩溃，且保留的 CPU 参考路径或原有实现可安全回退。
 4. **交付摘要**：记录修改文件清单、选用的 Compute SDK 版本与 `private_sdk_fingerprint`（如使用私有 SDK）、实际执行的命令结果，并明确标注哪些结论仅覆盖宿主测试、哪些已通过真机验证。

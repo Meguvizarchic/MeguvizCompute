@@ -12,8 +12,12 @@
 | --- | --- | --- |
 | `MGC_WITH_NCNN` | 构建锁定的真实 `ncnn` provider 与私有 SDK | `ON`；设为 `OFF` 可构建纯 CPU 参考版（`windows-reference`） |
 | `MGC_VULKAN` | 启用由 `ncnn` 托管的 Vulkan domain | `OFF`；启用时需同时提供 `MGC_GLSLANG_SOURCE` |
-| `MGC_NCNN_SOURCE` | 锁定的 `ncnn` 源码路径（commit `7e36d25cb153092ba87a60530455c7376fedf452`） | 配置阶段强制校验 commit 与 `third_party/patches/0001-vulkan-retirement-sync-fd.patch` 哈希 |
+| `MGC_HOST_OPENMP` | 为非 Android 宿主 `ncnn` 构建启用 OpenMP 并行 | `ON`；编译器支持 OpenMP 时自动生效，保证独立宿主高性能 |
+| `MGC_ANDROID_STATIC_OPENMP` | Android 端使用锁定 NDK 静态 OpenMP 运行时 | `OFF`；开启时仅支持 `arm64-v8a` / `armeabi-v7a` 并校验 SHA-256 |
+| `MGC_NCNN_SOURCE` | 锁定的 `ncnn` 源码路径（commit `7e36d25cb153092ba87a60530455c7376fedf452`） | 配置阶段固定 `core.abbrev=8` 校验 commit 与 `third_party/patches/0001-vulkan-retirement-sync-fd.patch` 哈希 |
 | `MGC_NCNN_LAYER_MANIFEST` | 可选的模型与 `ncnn` 算子裁剪清单文件路径 | 启用需 `MGC_WITH_NCNN=ON`，裁剪状态写入 `build-info.json` |
+| `MGC_NCNN_INT8` / `MGC_NCNN_BF16` / `MGC_NCNN_WEIGHT_QUANT` | 可选控制 `ncnn` 量化/BF16 支持 | 默认均 `ON`（独立通用优先）；组合瘦身构建可按需设为 `OFF` |
+| `MGC_NCNN_C_API` / `MGC_NCNN_PIXEL_ROTATE` / `MGC_NCNN_PIXEL_AFFINE` / `MGC_NCNN_PIXEL_DRAWING` | 可选控制 `ncnn` C API 与辅助像素变换接口 | 默认均 `ON`；纯推理组合包可按需关闭以缩减静态体积 |
 | `MGC_REQUIRED_PRIVATE_SDK_FINGERPRINT` | 期望匹配的私有 SDK 指纹 | 不匹配则在 `find_package` 或配置期报错拒绝 |
 | `MGC_GUARDED_PRODUCER_FENCE_EXPERIMENTAL` | 实验性受保护 AHB 生产者交接 | 默认 `OFF`，开启会改变 `build_fingerprint` 并激活能力 `19` |
 
