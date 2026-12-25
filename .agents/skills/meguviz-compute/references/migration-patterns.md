@@ -69,7 +69,7 @@ target_link_libraries(my_algo PRIVATE ncnn)
 
 **迁移后**：
 ```cmake
-find_package(MeguvizCompute 1.2.2 CONFIG REQUIRED)
+find_package(MeguvizCompute 1.2.3 CONFIG REQUIRED)
 # 若使用 backend_ncnn_sdk，务必校验构建指纹与安装 SDK 一致
 # -DMGC_REQUIRED_PRIVATE_SDK_FINGERPRINT=<build-info.json 中的 private_sdk_fingerprint>
 target_link_libraries(my_algo PRIVATE MeguvizCompute::backend_ncnn_sdk)

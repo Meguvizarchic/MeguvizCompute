@@ -1,11 +1,11 @@
 ---
 name: meguviz-compute
-description: 在 C、C++ 或 Android NDK 项目中新接入 MeguvizCompute（1.2.2），或将已有 CPU/Vulkan 缓冲区、张量算子、AHardwareBuffer 同步流及 ncnn 计算迁入其资源租约与有界异步提交接口。当涉及 MgcRuntime、MgcLease、AHardwareBuffer 同步围栏、MgcShaderpack 加载或评估与 MeguvizMemory 协作时触发；纯 CPU 内存池管理转交 MeguvizMemory，离线 GLSL 编译与打包转交 MeguvizShaderTools，视频插帧与媒体编解码分别转交 MeguvizRIFE 与 MeguvizMedia。
+description: 在 C、C++ 或 Android NDK 项目中新接入 MeguvizCompute（1.2.3），或将已有 CPU/Vulkan 缓冲区、张量算子、AHardwareBuffer 同步流及 ncnn 计算迁入其资源租约与有界异步提交接口。当涉及 MgcRuntime、MgcLease、AHardwareBuffer 同步围栏、MgcShaderpack 加载或评估与 MeguvizMemory 协作时触发；纯 CPU 内存池管理转交 MeguvizMemory，离线 GLSL 编译与打包转交 MeguvizShaderTools，视频插帧与媒体编解码分别转交 MeguvizRIFE 与 MeguvizMedia。
 ---
 
 # MeguvizCompute 接入与迁移
 
-`MeguvizCompute`（`1.2.2`）为 C11/C++17 与 Android NDK 应用提供统一的计算资源租约、有界异步提交、内建 CPU/Vulkan 算子、`MgcShaderpack` 运行时加载以及 `AHardwareBuffer` 跨端同步接口。
+`MeguvizCompute`（`1.2.3`）为 C11/C++17 与 Android NDK 应用提供统一的计算资源租约、有界异步提交、内建 CPU/Vulkan 算子、`MgcShaderpack` 运行时加载以及 `AHardwareBuffer` 跨端同步接口。
 
 ## 第 1 阶段：盘点工程现状
 
@@ -20,7 +20,7 @@ description: 在 C、C++ 或 Android NDK 项目中新接入 MeguvizCompute（1.2
 
 ## 第 2 阶段：选择模块与接入依赖
 
-在消费方 `CMakeLists.txt` 中通过 `find_package(MeguvizCompute 1.2.2 CONFIG REQUIRED)` 引入，并仅链接实际需要的目标：
+在消费方 `CMakeLists.txt` 中通过 `find_package(MeguvizCompute 1.2.3 CONFIG REQUIRED)` 引入，并仅链接实际需要的目标：
 
 | 使用场景 | CMake Target | 公共头文件 | 边界与前提 |
 | --- | --- | --- | --- |
