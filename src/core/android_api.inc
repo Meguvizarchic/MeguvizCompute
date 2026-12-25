@@ -62,49 +62,62 @@
         if (uint64_t(desc.stride) * 4 > UINT64_MAX / desc.height) return MGC_INVALID_ARGUMENT;
         try
         {
-            DomainScope slot(domain);
-            if (slot.status) return slot.status;
-            auto res = std::make_unique<MgcResource>();
-            res->ahb_allocator = std::make_unique<AhbAllocator>(domain->device, d.buffer);
-            auto import_failure = [&]() -> MgcStatus {
-                const auto status = res->ahb_allocator->last_result;
-                if (status == VK_ERROR_DEVICE_LOST) { report_device_lost(domain); return MGC_DEVICE_LOST; }
-                if (status == VK_ERROR_OUT_OF_HOST_MEMORY || status == VK_ERROR_OUT_OF_DEVICE_MEMORY) return MGC_OUT_OF_MEMORY;
-                if (status == VK_ERROR_FORMAT_NOT_SUPPORTED || status == VK_ERROR_FEATURE_NOT_PRESENT ||
-                    status == VK_ERROR_EXTENSION_NOT_PRESENT || status == VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR)
-                    return MGC_UNSUPPORTED_CAPABILITY;
-                return status == VK_SUCCESS ? MGC_UNSUPPORTED_CAPABILITY : MGC_INTERNAL_ERROR;
-            };
-            if (!res->ahb_allocator->valid) return import_failure();
-            res->gpu_image.create(int(desc.width), int(desc.height), size_t(4), 1, res->ahb_allocator.get());
-            if (res->gpu_image.empty()) return import_failure();
-            MgcResourceDesc resource{}; resource.header = MGC_HEADER_INIT(MgcResourceDesc);
-            resource.allocation_id = d.allocation_id ? d.allocation_id : next_allocation++;
-            resource.allocation_generation = d.allocation_generation ? d.allocation_generation : 1;
-            resource.capacity_bytes = std::max<uint64_t>(uint64_t(desc.stride) * desc.height * 4, res->ahb_allocator->properties.allocationSize);
-            resource.format = MGC_FORMAT_RGBA8; resource.usage = MGC_RESOURCE_ANDROID_AHB;
-            resource.width = desc.width; resource.height = desc.height; resource.row_stride_bytes = uint64_t(desc.stride) * 4;
+            MgcResource *owned = nullptr;
+            MgcResourceDesc resource{};
             {
-                std::lock_guard<std::mutex> identity(domain->allocations_mutex);
-                if (domain->allocations.count({resource.allocation_id, resource.allocation_generation}) || domain->ahb_allocations.count(d.buffer))
-                    return MGC_BUSY;
-                std::lock_guard<std::mutex> lock(domain->runtime->mutex);
-                if (domain->runtime->closed) return MGC_BUSY;
-                if (resource.capacity_bytes > domain->runtime->budget - domain->runtime->live_bytes) return MGC_OUT_OF_MEMORY;
-                domain->allocations.insert({resource.allocation_id, resource.allocation_generation});
-                try { domain->ahb_allocations.insert(d.buffer); }
-                catch (...) { domain->allocations.erase({resource.allocation_id, resource.allocation_generation}); throw; }
-                domain->runtime->live_bytes += resource.capacity_bytes;
+                DomainScope slot(domain);
+                if (slot.status) return slot.status;
+                auto res = std::make_unique<MgcResource>();
+                res->ahb_allocator = std::make_unique<AhbAllocator>(domain->device, d.buffer);
+                auto import_failure = [&]() -> MgcStatus {
+                    const auto status = res->ahb_allocator->last_result;
+                    if (status == VK_ERROR_DEVICE_LOST) { report_device_lost(domain); return MGC_DEVICE_LOST; }
+                    if (status == VK_ERROR_OUT_OF_HOST_MEMORY || status == VK_ERROR_OUT_OF_DEVICE_MEMORY) return MGC_OUT_OF_MEMORY;
+                    if (status == VK_ERROR_FORMAT_NOT_SUPPORTED || status == VK_ERROR_FEATURE_NOT_PRESENT ||
+                        status == VK_ERROR_EXTENSION_NOT_PRESENT || status == VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR)
+                        return MGC_UNSUPPORTED_CAPABILITY;
+                    return status == VK_SUCCESS ? MGC_UNSUPPORTED_CAPABILITY : MGC_INTERNAL_ERROR;
+                };
+                if (!res->ahb_allocator->valid) return import_failure();
+                res->gpu_image.create(int(desc.width), int(desc.height), size_t(4), 1, res->ahb_allocator.get());
+                if (res->gpu_image.empty()) return import_failure();
+                resource.header = MGC_HEADER_INIT(MgcResourceDesc);
+                resource.allocation_generation = d.allocation_generation ? d.allocation_generation : 1;
+                resource.capacity_bytes = std::max<uint64_t>(uint64_t(desc.stride) * desc.height * 4, res->ahb_allocator->properties.allocationSize);
+                resource.format = MGC_FORMAT_RGBA8; resource.usage = MGC_RESOURCE_ANDROID_AHB;
+                resource.width = desc.width; resource.height = desc.height; resource.row_stride_bytes = uint64_t(desc.stride) * 4;
+                {
+                    std::lock_guard<std::mutex> identity(domain->allocations_mutex);
+                    if (!d.allocation_id) {
+                        do {
+                            resource.allocation_id = next_allocation++;
+                            if (!resource.allocation_id) return MGC_OUT_OF_MEMORY;
+                        } while (domain->allocations.count({resource.allocation_id, resource.allocation_generation}));
+                    } else {
+                        resource.allocation_id = d.allocation_id;
+                        if (domain->allocations.count({resource.allocation_id, resource.allocation_generation}))
+                            return MGC_BUSY;
+                    }
+                    if (domain->ahb_allocations.count(d.buffer))
+                        return MGC_BUSY;
+                    std::lock_guard<std::mutex> lock(domain->runtime->mutex);
+                    if (domain->runtime->closed) return MGC_BUSY;
+                    if (resource.capacity_bytes > domain->runtime->budget - domain->runtime->live_bytes) return MGC_OUT_OF_MEMORY;
+                    domain->allocations.insert({resource.allocation_id, resource.allocation_generation});
+                    try { domain->ahb_allocations.insert(d.buffer); }
+                    catch (...) { domain->allocations.erase({resource.allocation_id, resource.allocation_generation}); throw; }
+                    domain->runtime->live_bytes += resource.capacity_bytes;
+                }
+                res->desc = resource; res->domain = domain; res->ahb = d.buffer;
+                res->budget_bytes = resource.capacity_bytes;
+                res->accounted_bytes = res->ahb_allocator->properties.allocationSize;
+                res->imported_allocation = true;
+                { std::lock_guard<std::mutex> lock(domain->runtime->mutex); allocation_change(domain, res->accounted_bytes, true, true); }
+                res->ahb_sync_mode = d.sync_mode;
+                res->external_family = d.external_queue_family ? d.external_queue_family : VK_QUEUE_FAMILY_FOREIGN_EXT;
+                AHardwareBuffer_acquire(d.buffer); mgc_domain_retain(domain);
+                owned = res.release();
             }
-            res->desc = resource; res->domain = domain; res->ahb = d.buffer;
-            res->budget_bytes = resource.capacity_bytes;
-            res->accounted_bytes = res->ahb_allocator->properties.allocationSize;
-            res->imported_allocation = true;
-            { std::lock_guard<std::mutex> lock(domain->runtime->mutex); allocation_change(domain, res->accounted_bytes, true, true); }
-            res->ahb_sync_mode = d.sync_mode;
-            res->external_family = d.external_queue_family ? d.external_queue_family : VK_QUEUE_FAMILY_FOREIGN_EXT;
-            AHardwareBuffer_acquire(d.buffer); mgc_domain_retain(domain);
-            MgcResource *owned = res.release();
             MgcLeaseDesc ld{}; ld.header = MGC_HEADER_INIT(MgcLeaseDesc);
             ld.content_id = d.content_id; ld.byte_length = resource.capacity_bytes; ld.access = d.access;
             ld.content_context = d.content_context; ld.retain_content = d.retain_content; ld.release_content = d.release_content;
@@ -310,10 +323,11 @@
             if (r->externally_owned) return reserve_external_locked(lease, out);
             r->external_transition = true;
         }
-        auto status = image_ownership(lease, false, true);
+        bool transition_claimed = false;
+        auto status = image_ownership(lease, false, true, &transition_claimed);
         {
             std::lock_guard<std::mutex> lock(r->mutex);
-            r->external_transition = false;
+            if (!transition_claimed) r->external_transition = false;
             if (!status) status = reserve_external_locked(lease, out);
         }
         return status;

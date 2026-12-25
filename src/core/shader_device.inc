@@ -204,7 +204,7 @@ void device_shader_check(const ncnn::VulkanDevice *device,const Artifact &a,cons
     for(size_t p=5;p<w.size();) {
         uint32_t count=w[p]>>16,op=w[p]&65535;
         if(op>=20&&op<=32&&count>=2)types[w[p+1]]=std::vector<uint32_t>(w.begin()+p,w.begin()+p+count);
-        if((op==43||op==50)&&count>=4)constants[w[p+2]]=w[p+3];
+        if((op==43||op==50)&&count>=4){pd::require(count<=5,4,"spirv_constant_width");constants[w[p+2]]=count==5?(uint64_t(w[p+4])<<32)|uint64_t(w[p+3]):uint64_t(w[p+3]);}
         if(op==71&&count==4&&w[p+2]==1)specids[w[p+1]]=w[p+3];
         if(op>=41&&count>=3&&w[p+1]<w[3]&&types.count(w[p+1]))value_types[w[p+2]]=w[p+1];
         if(op==10)pd::require(enabled.extension(spv_text(w.data()+p+1,count-1)),3,"spirv_extension_not_enabled");
@@ -217,14 +217,14 @@ void device_shader_check(const ncnn::VulkanDevice *device,const Artifact &a,cons
         p+=count;
     }
     for(auto &[id,spec]:specids)if(spec<specializations.size()){uint32_t bits=0;std::memcpy(&bits,&specializations[spec],4);constants[id]=bits;}
-    auto width=[&](uint32_t id){auto found=types.find(id);if(found==types.end())return 0u;const auto&t=found->second;if((t[0]&65535)==23){found=types.find(t[2]);if(found==types.end())return 0u;return found->second.size()>2?found->second[2]:0u;}return t.size()>2?t[2]:0u;};
+    auto width=[&](uint32_t id){auto found=types.find(id);if(found==types.end())return 0u;const auto&t=found->second;if((t[0]&65535)==23){if(t.size()<3)return 0u;found=types.find(t[2]);if(found==types.end())return 0u;return found->second.size()>2?found->second[2]:0u;}return t.size()>2?t[2]:0u;};
     using TypeLayout=std::pair<uint64_t,uint64_t>; // bytes, natural Workgroup alignment
     auto aligned=[](uint64_t size,uint64_t alignment){pd::require(alignment&&size<=UINT64_MAX-(alignment-1),4,"workgroup_alignment_overflow");return ((size+alignment-1)/alignment)*alignment;};
     std::function<TypeLayout(uint32_t,unsigned)> type_layout=[&](uint32_t id,unsigned depth)->TypeLayout {
         pd::require(depth<32,4,"spirv_type_cycle");auto found=types.find(id);pd::require(found!=types.end(),4,"spirv_type_missing");const auto&t=found->second;uint32_t op=t[0]&65535;
         if((op==21||op==22)&&t.size()>=3){pd::require(t[2]==8||t[2]==16||t[2]==32||t[2]==64,4,"workgroup_scalar_width");uint64_t bytes=t[2]/8;return {bytes,bytes};}
         if(op==20)return {4,4};
-        if((op==23||op==24)&&t.size()>=4){auto element=type_layout(t[2],depth+1);pd::require(t[3]>=2&&t[3]<=4,4,"workgroup_vector_dimension");if(op==23)return {element.first*t[3],element.second*(t[3]==3?4:t[3])};return {aligned(element.first,element.second)*t[3],element.second};}
+        if((op==23||op==24)&&t.size()>=4){auto element=type_layout(t[2],depth+1);pd::require(t[3]>=2&&t[3]<=4,4,"workgroup_vector_dimension");if(op==23){const uint64_t align_mul=t[3]==3?4u:uint64_t(t[3]);pd::require(element.first<=UINT64_MAX/t[3]&&element.second<=UINT64_MAX/align_mul,4,"workgroup_vector_overflow");return {element.first*t[3],element.second*align_mul};}const uint64_t col_stride=aligned(element.first,element.second);pd::require(col_stride<=UINT64_MAX/t[3],4,"workgroup_matrix_overflow");return {col_stride*t[3],element.second};}
         if(op==28&&t.size()>=4){pd::require(constants.count(t[3]),3,"dynamic_workgroup_array");auto element=type_layout(t[2],depth+1);uint64_t stride=aligned(element.first,element.second);pd::require(!stride||constants[t[3]]<=UINT64_MAX/stride,4,"workgroup_array_overflow");return {stride*constants[t[3]],element.second};}
         if(op==30){uint64_t size=0,alignment=1;for(size_t i=2;i<t.size();++i){auto element=type_layout(t[i],depth+1);size=aligned(size,element.second);pd::require(size<=UINT64_MAX-element.first,4,"workgroup_struct_overflow");size+=element.first;alignment=std::max(alignment,element.second);}return {aligned(size,alignment),alignment};}
         pd::require(false,3,"unsupported_workgroup_type");return {0,1};

@@ -21,6 +21,19 @@ struct OwnedGpuBatch {
 #endif
     enum Stage { PREPARE, ACQUIRE, RECORD, COMMAND, RELEASE, CLEANUP, DONE } stage = PREPARE;
     size_t acquire_index = 0, release_index = 0;
+#if defined(__ANDROID__)
+    uint32_t release_retries = 0;
+    static constexpr uint32_t max_release_retries = 8;
+    void invalidate_requested(MgcStatus cause) {
+        for (auto *output : requested) if (output) {
+            std::lock_guard<std::mutex> lock(output->resource->mutex);
+            if (output->desc.access == MGC_ACCESS_WRITE) {
+                output->resource->content_invalid = true;
+                output->resource->content_failure = cause;
+            }
+        }
+    }
+#endif
     bool recorded = false, callback_ok = false, failed = false, cleaned = false;
     bool final_submission_accepted = false;
     uint64_t wait_budget = 0;
@@ -138,19 +151,29 @@ struct OwnedGpuBatch {
             while(acquire_index<acquires.size()){
                 auto& transition=acquires[acquire_index];
                 if(!transition){++acquire_index;continue;}
-                if(ticket->cancelled.load()&&transition->discard_unsubmitted()){fail(MGC_CANCELLED);stage=RELEASE;break;}
+                if(ticket->cancelled.load()&&transition->discard_unsubmitted()){
+#if MGC_HAVE_PRODUCER_WAKE
+                    if(ticket->guarded_submission.load())invalidate_requested(MGC_CANCELLED);
+#endif
+                    fail(MGC_CANCELLED);stage=RELEASE;break;
+                }
                 auto status=transition->advance(wait_ns);
                 if(domain_is_lost(domain))return MGC_BUSY;
                 if(!transition->retired())return MGC_BUSY;
                 ++acquire_index;
-                if(status){fail(status);stage=RELEASE;break;}
+                if(status){invalidate_requested(status);fail(status);stage=RELEASE;break;}
             }
 #endif
             if(stage==ACQUIRE)stage=RECORD;
         }
         if(stage!=CLEANUP&&domain_is_lost(domain))return MGC_BUSY;
         if(stage==RECORD){
-            if(ticket->cancelled.load()){fail(MGC_CANCELLED);stage=RELEASE;}
+            if(ticket->cancelled.load()){
+#if defined(__ANDROID__) && MGC_HAVE_PRODUCER_WAKE
+                if(ticket->guarded_submission.load())invalidate_requested(MGC_CANCELLED);
+#endif
+                fail(MGC_CANCELLED);stage=RELEASE;
+            }
             else {
                 recorded=true;
                 NcnnGpuScope scope{domain->device,domain->blob_allocator,domain->staging_allocator,command.get(),views.data(),uint32_t(views.size())};
@@ -187,7 +210,7 @@ struct OwnedGpuBatch {
 #if defined(__ANDROID__)
             while(release_index<releases.size()){
                 auto& transition=releases[release_index];
-                if(!transition||release_index>=acquire_index){++release_index;continue;}
+                if(!transition||release_index>=acquire_index){++release_index;release_retries=0;continue;}
                 auto *resource=pinned[release_index]->resource;
                 auto status=transition->advance(wait_ns);
                 if(domain_is_lost(domain))return MGC_BUSY;
@@ -195,7 +218,20 @@ struct OwnedGpuBatch {
                 if(status)fail(status);
                 bool externally_ready;
                 {std::lock_guard<std::mutex> lock(resource->mutex);externally_ready=resource->externally_owned&&!resource->ownership_uncertain;}
-                if(!externally_ready){transition->retry_unsubmitted();return MGC_BUSY;}
+                if(!externally_ready){
+                    const bool retryable=status!=MGC_UNSUPPORTED_CAPABILITY&&status!=MGC_INVALID_ARGUMENT&&
+                        release_retries<max_release_retries&&transition->retry_unsubmitted();
+                    if(retryable){++release_retries;return MGC_BUSY;}
+                    const MgcStatus cause=status!=MGC_SUCCESS?status:MGC_INTERNAL_ERROR;
+                    fail(cause);
+                    {
+                        std::lock_guard<std::mutex> lock(resource->mutex);
+                        resource->ownership_uncertain=true;
+                        resource->content_invalid=true;
+                        resource->content_failure=cause;
+                    }
+                }
+                release_retries=0;
                 ++release_index;
             }
 #endif
@@ -252,17 +288,10 @@ struct OwnedGpuBatch {
 #if defined(__ANDROID__)
         // Check requested AHB leases before entering any GPU owner/device slot.
         // Private jobs may request leases not listed in their ticket, so the
-        // session-level producer check alone is insufficient.
-        auto invalidate_requested = [&](MgcStatus cause) {
-            for (auto *output : requested) if (output) {
-                std::lock_guard<std::mutex> lock(output->resource->mutex);
-                if (output->desc.access == MGC_ACCESS_WRITE) {
-                    output->resource->content_invalid = true;
-                    output->resource->content_failure = cause;
-                }
-            }
-        };
-        if (stage == PREPARE || stage == ACQUIRE) for (auto *lease : requested) {
+        // session-level producer check alone is insufficient. Once stage has
+        // entered ACQUIRE, transitions may already be submitted/owned and must
+        // retire cleanly through ACQUIRE -> RELEASE, never jump to CLEANUP.
+        if (stage == PREPARE) for (auto *lease : requested) {
             if (!lease || !lease->resource->ahb) continue;
 #if MGC_HAVE_PRODUCER_WAKE
             bool guarded_content = false;
@@ -312,7 +341,7 @@ struct OwnedGpuBatch {
             }
         }
 #if MGC_HAVE_PRODUCER_WAKE
-        if (ticket->guarded_submission.load() && (stage == PREPARE || stage == ACQUIRE)) {
+        if (ticket->guarded_submission.load() && stage == PREPARE) {
             bool unlisted_write = false;
             for (auto *output : requested) if (output) {
                 std::lock_guard<std::mutex> lock(output->resource->mutex);
