@@ -221,6 +221,13 @@ struct MgcDomain
 #if defined(__ANDROID__)
     std::set<AHardwareBuffer *> ahb_allocations;
     std::atomic<int32_t> sync_fd_probe{MGC_BUSY};
+    struct AhbTransitionPoolEntry {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer command = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+    };
+    std::mutex ahb_transition_pool_mutex;
+    std::vector<AhbTransitionPoolEntry> ahb_transition_pool;
 #endif
 #endif
 };
@@ -700,6 +707,20 @@ void cleanup_domain_device(MgcDomain *domain) {
     if (!domain->instance_owned) return;
     std::lock_guard<std::recursive_mutex> slot(execution_slot);
     std::lock_guard<std::mutex> gpu(instance_mutex);
+#if defined(__ANDROID__)
+    if (domain->device && domain->device->vkdevice()) {
+        std::vector<MgcDomain::AhbTransitionPoolEntry> entries;
+        {
+            std::lock_guard<std::mutex> pool_lock(domain->ahb_transition_pool_mutex);
+            entries.swap(domain->ahb_transition_pool);
+        }
+        const auto vk = domain->device->vkdevice();
+        for (const auto &entry : entries) {
+            if (entry.fence) ncnn::vkDestroyFence(vk, entry.fence, nullptr);
+            if (entry.pool) ncnn::vkDestroyCommandPool(vk, entry.pool, nullptr);
+        }
+    }
+#endif
     domain->kernel_pipelines.clear();
     if (domain->blob_allocator) domain->device->reclaim_blob_allocator(domain->blob_allocator);
     if (domain->staging_allocator) domain->device->reclaim_staging_allocator(domain->staging_allocator);
@@ -892,25 +913,36 @@ MgcStatus run_operation(MgcTicket *t)
 #if MGC_HAVE_NCNN
             if (provider == MGC_PROVIDER_NCNN_CPU)
             {
-                ncnn::Net net;
-                net.opt.use_vulkan_compute = false;
-                net.opt.num_threads = 1;
-                net.opt.use_packing_layout = false;
-                net.opt.use_fp16_storage = false;
-                net.opt.use_fp16_arithmetic = false;
-                if (net.load_param_mem(
-                        "7767517\n2 2\nInput input 0 1 in0\nReLU relu 1 1 in0 out0\n"))
-                    return MGC_INTERNAL_ERROR;
-                alignas(4) unsigned char empty_model[4] = {};
-                const unsigned char *model_cursor = empty_model;
-                ncnn::DataReaderFromMemory reader(model_cursor, sizeof(empty_model));
-                if (net.load_model(reader))
+                auto get_relu_net = []() -> const ncnn::Net * {
+                    static std::mutex cache_mutex;
+                    static std::unique_ptr<ncnn::Net> cache;
+                    std::lock_guard<std::mutex> lock(cache_mutex);
+                    if (cache) return cache.get();
+                    auto candidate = std::make_unique<ncnn::Net>();
+                    candidate->opt.use_vulkan_compute = false;
+                    candidate->opt.num_threads = 1;
+                    candidate->opt.use_packing_layout = false;
+                    candidate->opt.use_fp16_storage = false;
+                    candidate->opt.use_fp16_arithmetic = false;
+                    if (candidate->load_param_mem(
+                            "7767517\n2 2\nInput input 0 1 in0\nReLU relu 1 1 in0 out0\n"))
+                        return nullptr;
+                    alignas(4) unsigned char empty_model[4] = {};
+                    const unsigned char *model_cursor = empty_model;
+                    ncnn::DataReaderFromMemory reader(model_cursor, sizeof(empty_model));
+                    if (candidate->load_model(reader))
+                        return nullptr;
+                    cache = std::move(candidate);
+                    return cache.get();
+                };
+                const ncnn::Net *cached_net = get_relu_net();
+                if (!cached_net)
                     return MGC_INTERNAL_ERROR;
                 ncnn::Mat input(static_cast<int>(st.count));
                 if (input.empty())
                     return MGC_OUT_OF_MEMORY;
                 std::memcpy(input.data, src, static_cast<size_t>(d.byte_count));
-                auto ex = net.create_extractor();
+                auto ex = cached_net->create_extractor();
                 if (ex.input("in0", input))
                     return MGC_INTERNAL_ERROR;
                 ncnn::Mat output;
@@ -1041,11 +1073,16 @@ ProducerGateResult probe_producer_gate(MgcTicket *t, [[maybe_unused]] std::vecto
     bool waiting = false;
     for (auto *lease : t->leases) if (lease) {
         MgcStatus dependency;
+        int poll_fd = -1;
 #if defined(MGC_TEST_GUARDED_HOST)
         dependency = test_guard_probe(lease);
 #else
         if (!lease->resource->ahb) continue;
+#if MGC_HAVE_PRODUCER_WAKE
+        dependency = wait_ready_ex(lease, 0, &poll_fd);
+#else
         dependency = wait_ready(lease, 0);
+#endif
 #endif
         if (dependency == MGC_SUCCESS) continue;
         if (dependency != MGC_BUSY && dependency != MGC_TIMEOUT) {
@@ -1055,10 +1092,10 @@ ProducerGateResult probe_producer_gate(MgcTicket *t, [[maybe_unused]] std::vecto
         }
         waiting = true;
 #if MGC_HAVE_PRODUCER_WAKE
-        const int fd = dup_producer_poll_fd(lease);
-        if (fd >= 0) poll_fds.push_back(fd);
-        else if (fd == -2) result.inspectable = false;
+        if (poll_fd >= 0) poll_fds.push_back(poll_fd);
+        else if (poll_fd == -2) result.inspectable = false;
 #else
+        (void)poll_fd;
         result.inspectable = false;
 #endif
     }
@@ -1081,13 +1118,13 @@ ProducerGateResult probe_producer_gate(MgcTicket *t, [[maybe_unused]] std::vecto
 // watchdog bounds the error paths that have neither an fd nor a notify
 // (device loss, an unverifiable fence) without reintroducing a 5 ms loop.
 void wait_producer_progress(MgcSession *s, const std::vector<int> &fds, bool needs_backstop,
-    uint64_t observed_epoch) noexcept
+    uint64_t observed_epoch, int backstop_ms = 5) noexcept
 {
 #if MGC_PRODUCER_WAKE_FD
     (void)observed_epoch;
     const int wake_fd = s->identity->wake.fd;
     if (wake_fd >= 0) {
-        const int timeout = needs_backstop ? 5 : 1000;
+        const int timeout = needs_backstop ? backstop_ms : 1000;
         if (fds.size() + 1 <= 33) {
             // Common case: no heap allocation on the wait path.
             std::array<pollfd, 33> set{};
@@ -1113,9 +1150,9 @@ void wait_producer_progress(MgcSession *s, const std::vector<int> &fds, bool nee
         return;
     }
     std::unique_lock<std::mutex> lock(s->mutex);
-    // Without an eventfd only accept/close signal s->work; a bounded 5 ms
-    // wait keeps cleanup-gate completion from stalling up to the watchdog.
-    s->work.wait_for(lock, std::chrono::milliseconds(needs_backstop || wake_fd < 0 ? 5 : 1000));
+    // Without an eventfd only accept/close signal s->work; a bounded wait
+    // keeps cleanup-gate completion from stalling up to the watchdog.
+    s->work.wait_for(lock, std::chrono::milliseconds(needs_backstop || wake_fd < 0 ? backstop_ms : 1000));
 #else
     (void)fds;
     (void)needs_backstop;
@@ -1123,16 +1160,16 @@ void wait_producer_progress(MgcSession *s, const std::vector<int> &fds, bool nee
     // swallow a notification that arrived during the probe and force a full
     // timeout wait.
     std::unique_lock<std::mutex> lock(s->identity->wake.mutex);
-    s->identity->wake.changed.wait_for(lock, std::chrono::milliseconds(5), [&] {
+    s->identity->wake.changed.wait_for(lock, std::chrono::milliseconds(backstop_ms), [&] {
         return s->identity->wake.epoch.load(std::memory_order_acquire) != observed_epoch;
     });
 #endif
 }
 #else
-void wait_producer_progress(MgcSession *s, const std::vector<int> &, bool, uint64_t) noexcept
+void wait_producer_progress(MgcSession *s, const std::vector<int> &, bool, uint64_t, int backstop_ms = 5) noexcept
 {
     std::unique_lock<std::mutex> lock(s->mutex);
-    s->work.wait_for(lock, std::chrono::milliseconds(5));
+    s->work.wait_for(lock, std::chrono::milliseconds(backstop_ms));
 }
 #endif
 #if defined(__ANDROID__)
@@ -1238,6 +1275,7 @@ void worker(MgcSession *s)
             if (!t->deferred) break;
             // No device slot or session lock is held during retirement polls.
             // Cancellation cannot skip a poll or make this backoff spin.
+            int retire_backstop_ms = 1;
             for (;;) {
 #if MGC_HAVE_PRODUCER_WAKE && !MGC_PRODUCER_WAKE_FD
                 const uint64_t retire_epoch = s->identity->wake.epoch.load(std::memory_order_acquire);
@@ -1248,9 +1286,10 @@ void worker(MgcSession *s)
                 try { retired = t->retire(t->retire_context,t); } catch (...) {}
                 if (retired == MGC_SUCCESS) break;
                 if (retired == MGC_DEVICE_LOST) { t->deferred_failure = retired; t->resume_allowed = false; }
-                // Retirement is a bounded poll; a wake (completion, cancel,
-                // close) or the 5 ms backstop decides when to retry.
-                wait_producer_progress(s, {}, true, retire_epoch);
+                // Retirement is a bounded adaptive poll (1 -> 2 -> 4 -> 5 ms);
+                // a wake (completion, cancel, close) interrupts immediately.
+                wait_producer_progress(s, {}, true, retire_epoch, retire_backstop_ms);
+                retire_backstop_ms = std::min(5, retire_backstop_ms * 2);
             }
             t->deferred = false;
             t->retire = nullptr; t->retire_context = nullptr;
@@ -2773,11 +2812,13 @@ MgcStatus with_ncnn_gpu(MgcDomain *domain, MgcLease *const *leases, uint32_t cou
     auto status=with_ncnn_gpu_owned(domain,leases,count,std::move(anchor),fn,context);
     if(status!=MGC_BUSY||!ncnn_gpu_scope_deferred()||!ticket->deferred||!ticket->gpu_batch)return status;
     auto state=std::static_pointer_cast<OwnedGpuBatch>(ticket->gpu_batch);
+    int backoff_us=200;
     for(;;){
         MgcStatus retired=MGC_INTERNAL_ERROR;
         try{retired=ticket->retire(ticket->retire_context,ticket);}catch(...){}
         if(retired==MGC_SUCCESS)break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
+        backoff_us=std::min(5000,backoff_us*2);
     }
     ticket->deferred=false;ticket->retire=nullptr;ticket->retire_context=nullptr;
     return state->failed?state->failure:MGC_SUCCESS;

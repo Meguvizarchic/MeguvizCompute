@@ -167,8 +167,10 @@ void device_shader_check(const ncnn::VulkanDevice *device,const Artifact &a,cons
     pd::require(device&&device->is_valid(),3,"device_invalid");EnabledShaderDevice enabled(device);
     pd::require(a.options.object()&&a.facts.object()&&!a.facts_hash.empty(),3,"artifact_missing_execution_binding");
     const auto actual_options=shader_options(options),actual_facts=shader_facts(device);
-    pd::require(pd::dump(a.options)==pd::dump(actual_options)&&pd::hash(actual_options)==a.effective,4,"actual_options_mismatch");
-    pd::require(pd::dump(a.facts)==pd::dump(actual_facts)&&pd::hash(actual_facts)==a.facts_hash,4,"actual_device_facts_mismatch");
+    const std::string actual_options_canonical=pd::dump(actual_options);
+    const std::string actual_facts_canonical=pd::dump(actual_facts);
+    pd::require(a.options_canonical==actual_options_canonical&&pd::sha256(actual_options_canonical)==a.effective,4,"actual_options_mismatch");
+    pd::require(a.facts_canonical==actual_facts_canonical&&pd::sha256(actual_facts_canonical)==a.facts_hash,4,"actual_device_facts_mismatch");
     auto flag=[&](const char *key){return actual_options.flag(key);};
     pd::require(!flag("use_fp16_storage")||(enabled.s16&&enabled.s16->storageBuffer16BitAccess),3,"fp16_storage_not_enabled");
     pd::require(!flag("use_fp16_uniform")||(enabled.s16&&enabled.s16->uniformAndStorageBuffer16BitAccess),3,"fp16_uniform_not_enabled");
@@ -183,7 +185,7 @@ void device_shader_check(const ncnn::VulkanDevice *device,const Artifact &a,cons
     const bool maintenance=enabled.maintenance&&enabled.maintenance->maintenance4;
     const std::string expected=maintenance?"vulkan1.3":flag("use_subgroup_ops")||flag("use_cooperative_matrix")?"vulkan1.1":"vulkan1.0";
     pd::require(a.target==expected,4,"effective_target_mismatch");
-    uint32_t minimum=a.target=="vulkan1.3"?VK_MAKE_VERSION(1,3,0):a.target=="vulkan1.1"?VK_MAKE_VERSION(1,1,0):VK_MAKE_VERSION(1,0,0);
+    uint32_t minimum=a.target=="vulkan1.3"?VK_MAKE_VERSION(1,3,0):a.target=="vulkan1.2"?VK_MAKE_VERSION(1,2,0):a.target=="vulkan1.1"?VK_MAKE_VERSION(1,1,0):VK_MAKE_VERSION(1,0,0);
     pd::require(device->enabled_api_version()>=minimum,3,"vulkan_target_not_enabled");
     for(uint32_t cap:a.capabilities)pd::require(enabled.capability(cap),3,"spirv_capability_not_enabled:"+std::to_string(cap));
     const auto &limits=device->info.physicalDeviceProperties().limits;
