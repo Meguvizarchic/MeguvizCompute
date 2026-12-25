@@ -4,4 +4,4 @@ MeguvizCompute 1.2.2 development snapshot. Project-owned code is licensed under 
 
 The optional Android static OpenMP profile links the Android NDK LLVM OpenMP runtime, under Apache-2.0 with LLVM exceptions and applicable legacy notices. Its exact ABI-specific archive and bundled LLVM NOTICE are identified in `third_party/locks/ncnn.lock.json`; the complete NDK LLVM NOTICE is included with that profile. Other builds default to OpenMP OFF.
 
-Dual-license option (2026-12-25): This project is alternatively available under the Apache 2.0-NC License (SPDX: LicenseRef-Apache-2.0-NC, see LICENSE-APACHENC). Combined SPDX: LicenseRef-AGPLNC-3.0-Strict OR LicenseRef-Apache-2.0-NC. Third-party upstream notices remain unchanged.
+Dual-license option: This project is alternatively available under the Apache 2.0-NC License (SPDX: LicenseRef-Apache-2.0-NC, see LICENSE-APACHENC). Combined SPDX: LicenseRef-AGPLNC-3.0-Strict OR LicenseRef-Apache-2.0-NC. Third-party upstream notices remain unchanged.
