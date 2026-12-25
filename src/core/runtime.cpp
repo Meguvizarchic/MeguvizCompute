@@ -611,7 +611,7 @@ MgcStatus detach_retired_device(const std::shared_ptr<DeviceAdmission>& state){
     state->detached=true;
     auto current=current_device_admissions.find(state->device_index);
     if(current!=current_device_admissions.end()&&current->second==state)current_device_admissions.erase(current);
-    if(!state->domains&&!state->factory_pin){delete state->device;state->device=nullptr;device_admissions.erase(state->identity);}
+    if(!state->domains&&!state->factory_pin){delete state->device;state->device=nullptr;if(state->identity!=VK_NULL_HANDLE)device_admissions.erase(state->identity);}
     return MGC_SUCCESS;
 }
 MgcStatus service_loss_state(const std::shared_ptr<DeviceAdmission>& state){
@@ -648,7 +648,7 @@ MgcStatus pin_factory_locked(const std::shared_ptr<DeviceAdmission>& state,MgcRu
 }
 void attach_cached_device_locked(MgcDomain* domain,uint32_t index,MgcRuntime* runtime){
     if(domain->admission){auto old=domain->admission;if(old->domains)--old->domains;
-        if(!old->domains&&old->detached.load()&&!old->factory_pin&&old->device){delete old->device;old->device=nullptr;device_admissions.erase(old->identity);}}
+        if(!old->domains&&old->detached.load()&&!old->factory_pin&&old->device){delete old->device;old->device=nullptr;if(old->identity!=VK_NULL_HANDLE)device_admissions.erase(old->identity);}}
     domain->device=nullptr;domain->admission.reset();
     auto& current=current_device_admissions[index];
     if(!current){current=std::make_shared<DeviceAdmission>();current->device_index=index;current->epoch=next_device_epoch++;if(!current->epoch)throw std::bad_alloc();}
@@ -665,7 +665,7 @@ void attach_cached_device_locked(MgcDomain* domain,uint32_t index,MgcRuntime* ru
     if(domain->device){
         if(current->identity==VK_NULL_HANDLE)current->identity=domain->device->vkdevice();
         if(!domain->device->is_valid()&&domain->device->initialization_pending())pin_factory_locked(current,runtime);
-        device_admissions[current->identity]=current;
+        if(current->identity!=VK_NULL_HANDLE)device_admissions[current->identity]=current;
     }
     if(!current->factory_pin)current->factory_code.reset();
 }
@@ -697,7 +697,7 @@ MgcStatus service_factory(const std::shared_ptr<DeviceAdmission>& state){
         state->factory_pin=false;
         release_runtime=state->factory_runtime;state->factory_runtime=nullptr;
         {std::lock_guard<std::mutex> lock(release_runtime->mutex);--release_runtime->pending_initializations;}
-        if(state->detached.load()&&!state->domains&&state->device){delete state->device;state->device=nullptr;device_admissions.erase(state->identity);}
+        if(state->detached.load()&&!state->domains&&state->device){delete state->device;state->device=nullptr;if(state->identity!=VK_NULL_HANDLE)device_admissions.erase(state->identity);}
         if(!--instance_users){device_admissions.clear();current_device_admissions.clear();ncnn::destroy_gpu_instance();}
     }
     mgc_runtime_release(release_runtime);
@@ -729,7 +729,7 @@ void cleanup_domain_device(MgcDomain *domain) {
         --state->domains;
         if(!state->domains&&state->detached.load()&&!state->factory_pin){
             delete state->device;state->device=nullptr;
-            device_admissions.erase(state->identity);
+            if(state->identity!=VK_NULL_HANDLE)device_admissions.erase(state->identity);
         }
     }
     domain->instance_owned = false;
@@ -795,16 +795,17 @@ MgcStatus output_struct(void *out, const void *src, size_t size, size_t minimum)
     h->struct_size = caller_size;
     return MGC_SUCCESS;
 }
+bool dependency_kind_valid(uint32_t kind) noexcept
+{
+    return kind == MGC_DEPENDENCY_READY || kind == MGC_DEPENDENCY_HOST_WAIT ||
+           kind == MGC_DEPENDENCY_SYNC_FD;
+}
 MgcStatus validate_lease(MgcSession *s, MgcLease *l)
 {
     if (!l)
         return MGC_INVALID_ARGUMENT;
     if (l->resource->domain != s->domain)
         return MGC_INCOMPATIBLE_DOMAIN;
-    if (l->desc.dependency_kind != MGC_DEPENDENCY_READY &&
-        l->desc.dependency_kind != MGC_DEPENDENCY_HOST_WAIT &&
-        l->desc.dependency_kind != MGC_DEPENDENCY_SYNC_FD)
-        return MGC_UNSUPPORTED_CAPABILITY;
     return MGC_SUCCESS;
 }
 MgcStatus operation_valid(const MgcSubmitDesc &d)
@@ -813,9 +814,18 @@ MgcStatus operation_valid(const MgcSubmitDesc &d)
         return MGC_INVALID_ARGUMENT;
     auto *a = d.input;
     auto *b = d.output;
-    if (a->desc.access != MGC_ACCESS_READ || b->desc.access != MGC_ACCESS_WRITE)
-        return MGC_INVALID_ARGUMENT;
     if (a->resource == b->resource)
+        return MGC_INVALID_ARGUMENT;
+    uint32_t a_access = 0, b_access = 0;
+    {
+        auto *first = std::less<MgcResource *>{}(a->resource, b->resource) ? a->resource : b->resource;
+        auto *second = first == a->resource ? b->resource : a->resource;
+        std::lock_guard<std::mutex> lock_first(first->mutex);
+        std::lock_guard<std::mutex> lock_second(second->mutex);
+        a_access = a->desc.access;
+        b_access = b->desc.access;
+    }
+    if (a_access != MGC_ACCESS_READ || b_access != MGC_ACCESS_WRITE)
         return MGC_INVALID_ARGUMENT;
     if (d.operation == MGC_OPERATION_COPY)
         return d.byte_count && d.byte_count <= a->desc.byte_length &&
@@ -1034,6 +1044,11 @@ struct ProducerGateResult {
     bool producer_gate_skipped = false;
     bool inspectable = true; // at least one waiting dependency can be polled
 };
+#if defined(__ANDROID__)
+inline void close_poll_fd(int fd) noexcept { if (fd >= 0) ::close(fd); }
+#else
+inline void close_poll_fd(int) noexcept {}
+#endif
 // One non-blocking pass over a ticket's producer dependencies. A waiting
 // ticket contributes a duplicated fence descriptor so the worker can block on
 // the kernel fence instead of a timer. Resource locks are taken only inside
@@ -1092,8 +1107,10 @@ ProducerGateResult probe_producer_gate(MgcTicket *t, [[maybe_unused]] std::vecto
         }
         waiting = true;
 #if MGC_HAVE_PRODUCER_WAKE
-        if (poll_fd >= 0) poll_fds.push_back(poll_fd);
-        else if (poll_fd == -2) result.inspectable = false;
+        if (poll_fd >= 0) {
+            try { poll_fds.push_back(poll_fd); }
+            catch (...) { close_poll_fd(poll_fd); result.inspectable = false; }
+        } else if (poll_fd == -2) result.inspectable = false;
 #else
         (void)poll_fd;
         result.inspectable = false;
@@ -1125,27 +1142,35 @@ void wait_producer_progress(MgcSession *s, const std::vector<int> &fds, bool nee
     const int wake_fd = s->identity->wake.fd;
     if (wake_fd >= 0) {
         const int timeout = needs_backstop ? backstop_ms : 1000;
-        if (fds.size() + 1 <= 33) {
-            // Common case: no heap allocation on the wait path.
+        auto poll_stack = [&](int t) noexcept {
             std::array<pollfd, 33> set{};
             size_t count = 0;
             set[count++] = pollfd{wake_fd, POLLIN, 0};
-            for (const int fd : fds) if (fd >= 0) set[count++] = pollfd{fd, POLLIN, 0};
-            (void)::poll(set.data(), static_cast<nfds_t>(count), timeout);
+            for (const int fd : fds) if (fd >= 0 && count < set.size()) set[count++] = pollfd{fd, POLLIN, 0};
+            (void)::poll(set.data(), static_cast<nfds_t>(count), t);
             if (set[0].revents & (POLLIN | POLLERR | POLLHUP)) {
                 uint64_t value = 0;
                 (void)::read(wake_fd, &value, sizeof(value));
             }
+        };
+        if (fds.size() + 1 <= 33) {
+            // Common case: no heap allocation on the wait path.
+            poll_stack(timeout);
             return;
         }
-        std::vector<pollfd> set;
-        set.reserve(fds.size() + 1);
-        set.push_back(pollfd{wake_fd, POLLIN, 0});
-        for (const int fd : fds) if (fd >= 0) set.push_back(pollfd{fd, POLLIN, 0});
-        (void)::poll(set.data(), static_cast<nfds_t>(set.size()), timeout);
-        if (set[0].revents & (POLLIN | POLLERR | POLLHUP)) {
-            uint64_t value = 0;
-            (void)::read(wake_fd, &value, sizeof(value));
+        try {
+            std::vector<pollfd> set;
+            set.reserve(fds.size() + 1);
+            set.push_back(pollfd{wake_fd, POLLIN, 0});
+            for (const int fd : fds) if (fd >= 0) set.push_back(pollfd{fd, POLLIN, 0});
+            (void)::poll(set.data(), static_cast<nfds_t>(set.size()), timeout);
+            if (set[0].revents & (POLLIN | POLLERR | POLLHUP)) {
+                uint64_t value = 0;
+                (void)::read(wake_fd, &value, sizeof(value));
+            }
+        } catch (...) {
+            // On OOM fall back to stack-buffered poll with bounded watchdog.
+            poll_stack(backstop_ms);
         }
         return;
     }
@@ -1172,21 +1197,16 @@ void wait_producer_progress(MgcSession *s, const std::vector<int> &, bool, uint6
     s->work.wait_for(lock, std::chrono::milliseconds(backstop_ms));
 }
 #endif
-#if defined(__ANDROID__)
-inline void close_poll_fd(int fd) noexcept { if (fd >= 0) ::close(fd); }
-#else
-inline void close_poll_fd(int) noexcept {}
-#endif
-void worker(MgcSession *s)
+void worker(MgcSession *s, std::vector<MgcTicket *> pending)
 {
     worker_session = s;
-    // Accepted tickets stay in this worker-local list between probes. Only a
-    // new acceptance takes the session lock, so a blocked ticket does not
-    // bounce through s->queue on every wake. A blocked ticket remains counted
-    // by s->in_flight, which keeps it alive and makes the reorder safe:
-    // accept() still rejects a second ticket that references an in-flight
+    // Accepted tickets stay in this worker-local list between probes (pre-
+    // reserved to max_in_flight at session creation so draining never throws).
+    // Only a new acceptance takes the session lock, so a blocked ticket does
+    // not bounce through s->queue on every wake. A blocked ticket remains
+    // counted by s->in_flight, which keeps it alive and makes the reorder
+    // safe: accept() still rejects a second ticket that references an in-flight
     // resource, so independent tickets are the only ones reordered.
-    std::vector<MgcTicket *> pending;
     std::vector<int> poll_fds;
     for (;;)
     {
@@ -1432,6 +1452,12 @@ MgcStatus accept(MgcSession *s, std::unique_ptr<MgcTicket> &t, MgcTicket **out)
         locks.emplace_back(r->mutex, std::try_to_lock);
         if (!locks.back().owns_lock()) return MGC_BUSY;
     }
+    for (auto *l : t->leases)
+        if (!dependency_kind_valid(l->desc.dependency_kind))
+            return MGC_UNSUPPORTED_CAPABILITY;
+    if (t->desc.operation &&
+        (t->desc.input->desc.access != MGC_ACCESS_READ || t->desc.output->desc.access != MGC_ACCESS_WRITE))
+        return MGC_INVALID_ARGUMENT;
     for (auto *r : resources)
         if (r->maps || r->in_flight)
             return MGC_BUSY;
@@ -1824,8 +1850,10 @@ extern "C"
     }
     MgcStatus mgc_domain_capability(MgcDomain *d, uint32_t feature, MgcCapability *out)
     {
-        if (!d || feature < 1 || feature > MGC_CAP_GUARDED_PRODUCER_FENCE)
+        if (!d || !out || feature < 1 || feature > MGC_CAP_GUARDED_PRODUCER_FENCE)
             return MGC_INVALID_ARGUMENT;
+        if (!header_ok(&out->header, offsetof(MgcCapability, reserved)))
+            return MGC_UNSUPPORTED_ABI;
         MgcCapability v{};
         v.header = MGC_HEADER_INIT(MgcCapability);
         v.feature = feature;
@@ -2303,10 +2331,12 @@ extern "C"
                 if (!s->code_image.available()) return MGC_UNSUPPORTED_CAPABILITY;
             }
 #endif
+            std::vector<MgcTicket *> pending;
+            pending.reserve(v.max_in_flight);
             mgc_domain_retain(d);
             try
             {
-                s->worker = std::thread(worker, s.get());
+                s->worker = std::thread(worker, s.get(), std::move(pending));
             }
             catch (...)
             {
@@ -2483,12 +2513,15 @@ extern "C"
         uint64_t remaining = ns;
         for (;;) {
             const auto start = std::chrono::steady_clock::now();
-            const auto slice = std::chrono::nanoseconds(static_cast<int64_t>(std::min(remaining, slice_ns)));
+            const uint64_t slice_count = std::min(remaining, slice_ns);
+            const auto slice = std::chrono::nanoseconds(static_cast<int64_t>(slice_count));
             if (s->retired.wait_for(lock, slice, done)) return MGC_SUCCESS;
+            if (remaining <= slice_ns) return MGC_TIMEOUT;
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count();
-            if (elapsed > 0 && static_cast<uint64_t>(elapsed) >= remaining) return MGC_TIMEOUT;
-            if (elapsed > 0) remaining -= static_cast<uint64_t>(elapsed);
+            const uint64_t step = elapsed > 0 ? std::max<uint64_t>(static_cast<uint64_t>(elapsed), slice_count) : slice_count;
+            if (step >= remaining) return MGC_TIMEOUT;
+            remaining -= step;
         }
     }
     MgcStatus mgc_private_submit_host_job(MgcSession *s, const MgcHostJobDesc *input,
@@ -2773,8 +2806,9 @@ MgcStatus try_with_ncnn_domain_owner(NcnnDomainOwner *owner, NcnnDomainFn fn, vo
 MgcStatus try_with_ncnn_domain_owner_retire(NcnnDomainOwner *owner, NcnnDomainFn fn, void *ctx)
 {
     if(!owner)return MGC_INVALID_ARGUMENT;
+    const bool previous=owner->retirement_only;
     owner->retirement_only=true;
-    struct Reset {NcnnDomainOwner* owner;~Reset(){owner->retirement_only=false;}} reset{owner};
+    struct Reset {NcnnDomainOwner* owner;bool previous;~Reset(){owner->retirement_only=previous;}} reset{owner,previous};
     return call_ncnn_domain_owner(owner,fn,ctx,true);
 }
 MgcStatus ncnn_domain_owner_release(NcnnDomainOwner *owner)

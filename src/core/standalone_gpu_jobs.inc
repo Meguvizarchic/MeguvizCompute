@@ -253,7 +253,7 @@ MgcStatus finish_claim(std::shared_ptr<Job> job,size_t index,uint64_t wait,bool 
     }
     return serviced==MGC_SUCCESS?job->outcome:MGC_BUSY;
 }
-MgcStatus start(MgcDomain* domain,MgcLease* lease,bool acquire,bool own_transition,bool probe) {
+MgcStatus start(MgcDomain* domain,MgcLease* lease,bool acquire,bool own_transition,bool probe,bool* transition_claimed=nullptr) {
     if(active_ticket)return MGC_BUSY;
     auto key=lease?image_key(lease,acquire):ImageKey{};
     const bool lost=domain_is_lost(domain);
@@ -263,6 +263,7 @@ MgcStatus start(MgcDomain* domain,MgcLease* lease,bool acquire,bool own_transiti
         for(size_t i=0;i<state.slots.size();++i)if(state.slots[i].job) {
             auto& slot=state.slots[i];auto& item=*slot.job;
             if((probe&&item.probe&&item.domain==domain)||(!probe&&!item.probe&&item.key==key)) {
+                if(transition_claimed&&item.own_flag)*transition_claimed=true;
                 if(slot.polling)return MGC_BUSY;slot.polling=true;job=slot.job;index=i;break;
             }
         }
@@ -288,12 +289,13 @@ MgcStatus start(MgcDomain* domain,MgcLease* lease,bool acquire,bool own_transiti
                     auto* resource=lease->resource;
                     std::lock_guard<std::mutex> lock(resource->mutex);
                     if(resource->maps||resource->in_flight||resource->ownership_uncertain||
-                        (resource->external_transition&&!own_transition)||resource->external_access_state==1||resource->external_access_state==2)
+                        (resource->external_transition&&!own_transition)||resource->external_access_state==1||resource->external_access_state==2||
+                        (resource->external_access_state==3&&(!acquire||!meguviz_compute_detail::same_producer_content(resource->external_access_state,lease->desc.content_id,resource->current_content))))
                         result=MGC_BUSY;
                     else {
                         ++resource->in_flight;job->reserved=true;
                         job->own_flag=!acquire;
-                        if(job->own_flag)resource->external_transition=true;
+                        if(job->own_flag){resource->external_transition=true;if(transition_claimed)*transition_claimed=true;}
                         mgc_lease_retain(lease);job->lease=lease;
                     }
                 }
@@ -336,7 +338,8 @@ MgcStatus service_standalone_image(MgcLease* lease,bool acquire) {
     }
     return job?standalone_gpu_detail::finish_claim(job,index,0,true):MGC_SUCCESS;
 }
-MgcStatus image_ownership(MgcLease* lease,bool acquire,bool own_transition) {
+MgcStatus image_ownership(MgcLease* lease,bool acquire,bool own_transition,bool* transition_claimed) {
+    if(transition_claimed)*transition_claimed=false;
     if(!lease)return MGC_INVALID_ARGUMENT;
     if(!lease->resource->ahb)return MGC_SUCCESS;
     const auto serviced=service_standalone_image(lease,acquire);if(serviced)return serviced;
@@ -354,7 +357,7 @@ MgcStatus image_ownership(MgcLease* lease,bool acquire,bool own_transition) {
             resource->external_access_state==2||(resource->external_access_state==3&&(!acquire||!meguviz_compute_detail::same_producer_content(resource->external_access_state, lease->desc.content_id, resource->current_content))))return MGC_BUSY;
         if(acquire!=resource->externally_owned)return MGC_SUCCESS;
     }
-    try{return standalone_gpu_detail::start(lease->resource->domain,lease,acquire,own_transition,false);}
+    try{return standalone_gpu_detail::start(lease->resource->domain,lease,acquire,own_transition,false,transition_claimed);}
     catch(const std::bad_alloc&){return MGC_OUT_OF_MEMORY;}catch(...){return MGC_INTERNAL_ERROR;}
 }
 #endif

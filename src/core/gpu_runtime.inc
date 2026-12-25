@@ -5,15 +5,22 @@ MgcStatus wait_fd(int fd, uint64_t timeout_ns)
     if (fd == -1) return MGC_SUCCESS;
     if (fd < -1) return MGC_INVALID_ARGUMENT;
     const auto start = std::chrono::steady_clock::now();
+    bool first = true;
     for (;;) {
         int timeout_ms = -1;
         if (timeout_ns != UINT64_MAX) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
-            if (timeout_ns && uint64_t(elapsed) >= timeout_ns) return MGC_TIMEOUT;
-            const uint64_t left = timeout_ns ? timeout_ns - uint64_t(elapsed) : 0;
-            const uint64_t ms = left / 1000000 + (left % 1000000 != 0);
-            timeout_ms = int(std::min<uint64_t>(ms, INT32_MAX));
+            const uint64_t elapsed_ns = elapsed > 0 ? uint64_t(elapsed) : 0;
+            if (timeout_ns && elapsed_ns >= timeout_ns) {
+                if (!first) return MGC_TIMEOUT;
+                timeout_ms = 0;
+            } else {
+                const uint64_t left = timeout_ns ? timeout_ns - elapsed_ns : 0;
+                const uint64_t ms = left / 1000000 + (left % 1000000 != 0);
+                timeout_ms = int(std::min<uint64_t>(ms, INT32_MAX));
+            }
         }
+        first = false;
         const int status = meguviz_compute_detail::sync_file_wait(fd, timeout_ms);
         if (status == 0) return MGC_SUCCESS;
         if (status == -2) return MGC_PRODUCER_FAILED;
@@ -43,9 +50,11 @@ MgcLease *detach_external_status_locked(MgcResource *r, MgcStatus ready)
     if (r->producer_guard == 1 || r->producer_guard == 3) return nullptr;
     if (r->external_access_fd >= 0) close(r->external_access_fd);
     r->external_access_fd = -1;
-    if (r->external_access_state == 3 && r->external_access_lease && r->external_access_lease->acquire_fd >= 0) {
-        close(r->external_access_lease->acquire_fd);
-        r->external_access_lease->acquire_fd = -1;
+    if (r->external_access_state == 3 && r->external_access_lease) {
+        if (r->external_access_lease->acquire_fd >= 0) {
+            close(r->external_access_lease->acquire_fd);
+            r->external_access_lease->acquire_fd = -1;
+        }
         r->external_access_lease->desc.dependency_kind = MGC_DEPENDENCY_READY;
     }
     r->external_access_state = 0;
@@ -133,7 +142,7 @@ MgcStatus wait_ready_ex(MgcLease *l, uint64_t timeout_ns, int *out_poll_fd)
             }
             if (r->content_invalid) return r->content_failure;
 #if MGC_HAVE_NCNN && NCNN_VULKAN
-            if (r->external_transition || r->external_access_state == 1) {
+            if (r->ownership_uncertain || r->external_transition || r->external_access_state == 1) {
                 if (out_poll_fd) *out_poll_fd = -2;
                 return MGC_BUSY;
             }
@@ -160,8 +169,13 @@ MgcStatus wait_ready_ex(MgcLease *l, uint64_t timeout_ns, int *out_poll_fd)
         uint64_t remaining = timeout_ns;
         if (timeout_ns != UINT64_MAX && timeout_ns) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
-            if (uint64_t(elapsed) >= timeout_ns) { if (copy >= 0) close(copy); return MGC_TIMEOUT; }
-            remaining -= uint64_t(elapsed);
+            const uint64_t elapsed_ns = elapsed > 0 ? uint64_t(elapsed) : 0;
+            if (elapsed_ns >= timeout_ns) {
+                if (attempt > 0) { if (copy >= 0) close(copy); return MGC_TIMEOUT; }
+                remaining = 0;
+            } else {
+                remaining -= elapsed_ns;
+            }
         }
         MgcStatus status;
         int probed = -1;
@@ -281,7 +295,7 @@ ncnn::VkMat gpu_slice(const ncnn::VkMat &allocation, int first, int count)
 }
 #if defined(__ANDROID__)
 MgcStatus probe_sync_fd(MgcDomain *domain);
-MgcStatus image_ownership(MgcLease *lease,bool acquire,bool own_transition=false);
+MgcStatus image_ownership(MgcLease *lease,bool acquire,bool own_transition=false,bool *transition_claimed=nullptr);
 
 #endif
 #include "gpu_kernels.inc"

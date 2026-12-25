@@ -161,8 +161,8 @@ private:
                         resource_->domain->ahb_transition_pool.push_back({pool_, command_, fence_});
                         recycled = true;
                     }
-                } else {
-                    remember(vk_error(rc));
+                } else if (rc == VK_ERROR_DEVICE_LOST) {
+                    remember(MGC_DEVICE_LOST);
                 }
             }
         }
