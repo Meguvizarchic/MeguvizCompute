@@ -12,28 +12,90 @@ import hashlib
 import json
 import os
 import pathlib
+import platform
 import shutil
 import subprocess
 import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SDK = pathlib.Path(r'C:\Users\Administrator\AppData\Local\Android\Sdk')
-NDK = SDK/'ndk/30.0.16248370'
-CMAKE = SDK/'cmake/4.1.2/bin/cmake.exe'
+
+
+def _ver_key(name):
+    return tuple(int(part) if part.isdigit() else 0 for part in name.replace('-', '.').split('.'))
+
+
+def detect_sdk():
+    for var in ('ANDROID_HOME', 'ANDROID_SDK_ROOT'):
+        if os.environ.get(var):
+            p = pathlib.Path(os.environ[var])
+            if p.is_dir():
+                return p
+    cands = [pathlib.Path('/opt/android-sdk'), pathlib.Path('/usr/local/lib/android/sdk'),
+             pathlib.Path.home() / 'Android/Sdk', pathlib.Path.home() / 'Library/Android/sdk']
+    if os.environ.get('LOCALAPPDATA'):
+        cands.append(pathlib.Path(os.environ['LOCALAPPDATA']) / 'Android/Sdk')
+    for cand in cands:
+        if cand.is_dir():
+            return cand
+    return pathlib.Path('/opt/android-sdk')
+
+
+def detect_ndk(sdk, allow_env=True):
+    if allow_env:
+        for var in ('MEGUVIZ_NDK_ROOT', 'ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT'):
+            if os.environ.get(var):
+                p = pathlib.Path(os.environ[var])
+                if p.is_dir():
+                    return p
+    pinned = sdk / 'ndk/30.0.16248370'
+    if pinned.is_dir():
+        return pinned
+    ndks = sorted((p for p in (sdk / 'ndk').glob('*') if p.is_dir()), key=lambda p: _ver_key(p.name)) if (sdk / 'ndk').is_dir() else []
+    return ndks[-1] if ndks else pinned
+
+
+def detect_cmake(sdk):
+    exe = 'cmake.exe' if platform.system().lower() == 'windows' else 'cmake'
+    pinned = sdk / 'cmake/4.1.2/bin' / exe
+    if pinned.is_file():
+        return pinned
+    cmakes = sorted((p for p in (sdk / 'cmake').glob('*/bin/' + exe) if p.is_file()), key=lambda p: _ver_key(p.parent.parent.name)) if (sdk / 'cmake').is_dir() else []
+    if cmakes:
+        return cmakes[-1]
+    found = shutil.which('cmake')
+    return pathlib.Path(found) if found else pinned
+
+
+def llvm_prebuilt_tag(ndk):
+    sys_name = platform.system().lower()
+    if sys_name == 'windows':
+        return 'windows-x86_64'
+    if sys_name == 'darwin':
+        for tag in ('darwin-arm64', 'darwin-x86_64'):
+            if (ndk / 'toolchains/llvm/prebuilt' / tag).is_dir():
+                return tag
+        return 'darwin-x86_64'
+    return 'linux-x86_64'
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--abi', choices=['arm64', 'v7'], required=True)
+    parser.add_argument('--sdk', type=pathlib.Path)
+    parser.add_argument('--ndk', type=pathlib.Path)
+    parser.add_argument('--cmake', type=pathlib.Path)
     args = parser.parse_args()
+    sdk = (args.sdk or detect_sdk()).resolve()
+    ndk = (args.ndk or detect_ndk(sdk, allow_env=(args.sdk is None))).resolve()
+    cmake = args.cmake or detect_cmake(sdk)
     preset = 'android-'+args.abi+'-api27'
     android_abi = 'arm64-v8a' if args.abi == 'arm64' else 'armeabi-v7a'
     out = ROOT/'build/reports'/('sdk-'+preset+'-'+str(time.time_ns()))
     out.mkdir(parents=True)
     env = os.environ.copy()
-    env['MEGUVIZ_NDK_ROOT'] = str(NDK)
-    env['PATH'] = str(CMAKE.parent)+';'+env.get('PATH', '')
+    env['MEGUVIZ_NDK_ROOT'] = str(ndk)
+    env['PATH'] = str(cmake.parent) + os.pathsep + env.get('PATH', '')
     records = []
 
     def run(name, argv):
@@ -46,10 +108,10 @@ def main():
             raise RuntimeError(str(path)+'\n'+path.read_text(errors='replace')[-10000:])
         return path
 
-    run('configure', [CMAKE, '--preset', preset])
-    run('build', [CMAKE, '--build', '--preset', preset])
+    run('configure', [cmake, '--preset', preset])
+    run('build', [cmake, '--build', '--preset', preset])
     prefix = ROOT/'build/install'/preset
-    run('install', [CMAKE, '--install', ROOT/'build'/preset, '--prefix', prefix])
+    run('install', [cmake, '--install', ROOT/'build'/preset, '--prefix', prefix])
     info = json.loads((prefix/'lib/cmake/MeguvizCompute/build-info.json').read_text())
     src = out/'external-source'
     src.mkdir()
@@ -78,13 +140,14 @@ add_library(compute_closure SHARED entry.cpp)
 target_link_libraries(compute_closure PRIVATE MeguvizCompute::backend_ncnn_sdk)
 target_link_options(compute_closure PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map" "-Wl,-z,max-page-size=16384" "-Wl,--no-undefined")
 ''')
-    run('external-configure', [CMAKE, '-S', src, '-B', out/'external-build', '-G', 'Ninja',
-                              '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_TOOLCHAIN_FILE='+str(NDK/'build/cmake/android.toolchain.cmake'),
+    run('external-configure', [cmake, '-S', src, '-B', out/'external-build', '-G', 'Ninja',
+                              '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_TOOLCHAIN_FILE='+str(ndk/'build/cmake/android.toolchain.cmake'),
                               '-DANDROID_ABI='+android_abi, '-DANDROID_PLATFORM=android-27', '-DANDROID_STL=c++_static',
                               '-DCMAKE_PREFIX_PATH='+str(prefix), '-DCMAKE_FIND_ROOT_PATH='+str(prefix), '-DMeguvizCompute_DIR='+str(prefix/'lib/cmake/MeguvizCompute'), '-DMGC_REQUIRED_PRIVATE_SDK_FINGERPRINT='+info['private_sdk_fingerprint']])
-    run('external-build', [CMAKE, '--build', out/'external-build', '--parallel', '4'])
+    run('external-build', [cmake, '--build', out/'external-build', '--parallel', '4'])
     dso = out/'external-build/libcompute_closure.so'
-    readelf = NDK/'toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe'
+    exe_ext = '.exe' if platform.system().lower() == 'windows' else ''
+    readelf = ndk/'toolchains/llvm/prebuilt'/llvm_prebuilt_tag(ndk)/('bin/llvm-readelf' + exe_ext)
     inspection = run('elf', [readelf, '--file-header', '--program-headers', '--dynamic', '--dyn-syms', '--wide', dso])
     raw = inspection.read_text()
     loads = [line.split()[-1] for line in raw.splitlines() if line.strip().startswith('LOAD ')]
