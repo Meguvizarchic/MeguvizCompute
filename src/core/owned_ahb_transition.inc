@@ -143,9 +143,34 @@ private:
         if (borrowed_queue_) { device_->reclaim_queue(queue_family_, borrowed_queue_); borrowed_queue_ = VK_NULL_HANDLE; }
         measurement_.reset();
         if (semaphore_) ncnn::vkDestroySemaphore(vk, semaphore_, nullptr);
-        if (fence_) ncnn::vkDestroyFence(vk, fence_, nullptr);
-        if (pool_) ncnn::vkDestroyCommandPool(vk, pool_, nullptr);
-        semaphore_ = VK_NULL_HANDLE; fence_ = VK_NULL_HANDLE; pool_ = VK_NULL_HANDLE; command_ = VK_NULL_HANDLE;
+        semaphore_ = VK_NULL_HANDLE;
+        bool recycled = false;
+        if (gpu_ready_ && resource_ && resource_->domain && !domain_is_lost(resource_->domain) &&
+            pool_ && command_ && fence_ && ncnn::vkResetFences && ncnn::vkResetCommandPool) {
+            bool has_room = false;
+            {
+                std::lock_guard<std::mutex> lock(resource_->domain->ahb_transition_pool_mutex);
+                has_room = resource_->domain->ahb_transition_pool.size() < 8;
+            }
+            if (has_room) {
+                VkResult rc = ncnn::vkResetFences(vk, 1, &fence_);
+                if (rc == VK_SUCCESS) rc = ncnn::vkResetCommandPool(vk, pool_, 0);
+                if (rc == VK_SUCCESS) {
+                    std::lock_guard<std::mutex> lock(resource_->domain->ahb_transition_pool_mutex);
+                    if (resource_->domain->ahb_transition_pool.size() < 8) {
+                        resource_->domain->ahb_transition_pool.push_back({pool_, command_, fence_});
+                        recycled = true;
+                    }
+                } else {
+                    remember(vk_error(rc));
+                }
+            }
+        }
+        if (!recycled) {
+            if (fence_) ncnn::vkDestroyFence(vk, fence_, nullptr);
+            if (pool_) ncnn::vkDestroyCommandPool(vk, pool_, nullptr);
+        }
+        fence_ = VK_NULL_HANDLE; pool_ = VK_NULL_HANDLE; command_ = VK_NULL_HANDLE;
         if (acquire_copy_ >= 0) close(acquire_copy_);
         if (exported_fd_ >= 0) close(exported_fd_);
         acquire_copy_ = exported_fd_ = -1;
@@ -194,15 +219,26 @@ private:
         }
         VkCommandPoolCreateInfo pool{}; pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT; pool.queueFamilyIndex = device_->info.compute_queue_family_index();
-        auto status = ncnn::vkCreateCommandPool(vk, &pool, nullptr, &pool_);
-        if (status != VK_SUCCESS) return finish_unsubmitted(vk_error(status));
-        VkCommandBufferAllocateInfo allocation{}; allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        allocation.commandPool = pool_; allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; allocation.commandBufferCount = 1;
-        status = ncnn::vkAllocateCommandBuffers(vk, &allocation, &command_);
-        if (status != VK_SUCCESS) return finish_unsubmitted(vk_error(status));
-        VkFenceCreateInfo fence{}; fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        status = ncnn::vkCreateFence(vk, &fence, nullptr, &fence_);
-        if (status != VK_SUCCESS) return finish_unsubmitted(vk_error(status));
+        {
+            std::lock_guard<std::mutex> lock(resource_->domain->ahb_transition_pool_mutex);
+            if (!resource_->domain->ahb_transition_pool.empty()) {
+                const auto entry = resource_->domain->ahb_transition_pool.back();
+                resource_->domain->ahb_transition_pool.pop_back();
+                pool_ = entry.pool; command_ = entry.command; fence_ = entry.fence;
+            }
+        }
+        VkResult status = VK_SUCCESS;
+        if (!pool_) {
+            status = ncnn::vkCreateCommandPool(vk, &pool, nullptr, &pool_);
+            if (status != VK_SUCCESS) return finish_unsubmitted(vk_error(status));
+            VkCommandBufferAllocateInfo allocation{}; allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            allocation.commandPool = pool_; allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; allocation.commandBufferCount = 1;
+            status = ncnn::vkAllocateCommandBuffers(vk, &allocation, &command_);
+            if (status != VK_SUCCESS) return finish_unsubmitted(vk_error(status));
+            VkFenceCreateInfo fence{}; fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            status = ncnn::vkCreateFence(vk, &fence, nullptr, &fence_);
+            if (status != VK_SUCCESS) return finish_unsubmitted(vk_error(status));
+        }
         if (acquire_) {
             std::lock_guard<std::mutex> lock(resource_->mutex);
             original_acquire_fd_ = lease_->acquire_fd;

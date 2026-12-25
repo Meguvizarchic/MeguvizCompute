@@ -112,8 +112,9 @@ MgcStatus reserve_external_locked(MgcLease *lease, int32_t *out)
     return MGC_SUCCESS;
 }
 #endif
-MgcStatus wait_ready(MgcLease *l, uint64_t timeout_ns)
+MgcStatus wait_ready_ex(MgcLease *l, uint64_t timeout_ns, int *out_poll_fd)
 {
+    if (out_poll_fd) *out_poll_fd = -1;
     if (!l) return MGC_INVALID_ARGUMENT;
 #if defined(__ANDROID__)
     ScopedLeaseCall call(l);
@@ -123,17 +124,22 @@ MgcStatus wait_ready(MgcLease *l, uint64_t timeout_ns)
         int copy = -1, original = -1;
         bool external = false;
         uint64_t generation = 0;
-        uint32_t access_state = 0, guard = 0;
+        uint32_t access_state = 0;
         {
             std::unique_lock<std::mutex> lock(r->mutex, std::try_to_lock);
-            if (!lock.owns_lock()) return MGC_BUSY;
+            if (!lock.owns_lock()) {
+                if (out_poll_fd) *out_poll_fd = -2;
+                return MGC_BUSY;
+            }
             if (r->content_invalid) return r->content_failure;
 #if MGC_HAVE_NCNN && NCNN_VULKAN
-            if (r->external_transition || r->external_access_state == 1) return MGC_BUSY;
+            if (r->external_transition || r->external_access_state == 1) {
+                if (out_poll_fd) *out_poll_fd = -2;
+                return MGC_BUSY;
+            }
             if (r->external_access_state == 2 || r->external_access_state == 3) {
                 external = true; original = r->external_access_fd;
                 generation = r->external_access_generation; access_state = r->external_access_state;
-                guard = r->producer_guard;
             } else
 #endif
             {
@@ -143,7 +149,13 @@ MgcStatus wait_ready(MgcLease *l, uint64_t timeout_ns)
 #endif
             }
             if (original < 0 && !external) return MGC_SUCCESS;
-            if (original >= 0) { copy = dup(original); if (copy < 0) return MGC_INTERNAL_ERROR; }
+            if (original >= 0) {
+                copy = dup(original);
+                if (copy < 0) {
+                    if (out_poll_fd) *out_poll_fd = -2;
+                    return MGC_INTERNAL_ERROR;
+                }
+            }
         }
         uint64_t remaining = timeout_ns;
         if (timeout_ns != UINT64_MAX && timeout_ns) {
@@ -152,21 +164,36 @@ MgcStatus wait_ready(MgcLease *l, uint64_t timeout_ns)
             remaining -= uint64_t(elapsed);
         }
         MgcStatus status;
-#if MGC_HAVE_NCNN && NCNN_VULKAN
-        if (external && guard && remaining == 0) {
-            const int probed = meguviz_compute_detail::sync_file_probe(copy);
-            status = probed == 0 ? MGC_SUCCESS : probed == 1 ? MGC_TIMEOUT :
-                probed == 2 ? MGC_BUSY : probed == -2 ? MGC_PRODUCER_FAILED : MGC_INTERNAL_ERROR;
-        } else
-#endif
+        int probed = -1;
+        if (remaining == 0) {
+            probed = meguviz_compute_detail::sync_file_probe(copy);
+            if (probed == -1 && (errno == EINVAL || errno == ENOTTY || errno == EPERM))
+                status = wait_fd(copy, 0);
+            else
+                status = probed == 0 ? MGC_SUCCESS : probed == 1 ? MGC_TIMEOUT :
+                    probed == 2 ? MGC_BUSY : probed == -2 ? MGC_PRODUCER_FAILED : MGC_INTERNAL_ERROR;
+        } else {
             status = wait_fd(copy, remaining);
+        }
+        if (status != MGC_SUCCESS && status != MGC_PRODUCER_FAILED) {
+            if (out_poll_fd && copy >= 0 && probed == 1) {
+                // Keep the already-duped active sync_file fd for worker poll().
+                *out_poll_fd = copy;
+            } else {
+                if (copy >= 0) close(copy);
+                if (out_poll_fd && (status == MGC_BUSY || status == MGC_TIMEOUT)) *out_poll_fd = -2;
+            }
+            return status;
+        }
         if (copy >= 0) close(copy);
-        if (status != MGC_SUCCESS && status != MGC_PRODUCER_FAILED) return status;
         MgcLease *pin = nullptr;
         bool guard_pending = false, stale = false;
         {
             std::unique_lock<std::mutex> lock(r->mutex, std::try_to_lock);
-            if (!lock.owns_lock()) return MGC_BUSY;
+            if (!lock.owns_lock()) {
+                if (out_poll_fd) *out_poll_fd = -2;
+                return MGC_BUSY;
+            }
 #if MGC_HAVE_NCNN && NCNN_VULKAN
             if (external) {
                 if (r->external_access_state != access_state || r->external_access_generation != generation) stale = true;
@@ -199,48 +226,20 @@ MgcStatus wait_ready(MgcLease *l, uint64_t timeout_ns)
         if (pin) mgc_lease_release(pin);
         if (stale) continue;
         if (status == MGC_PRODUCER_FAILED) return status;
-        if (guard_pending) return MGC_BUSY;
+        if (guard_pending) return MGC_BUSY; // Satisfied fence behind closed cleanup gate: out_poll_fd stays -1 (wakes via eventfd).
         return MGC_SUCCESS;
     }
+    if (out_poll_fd) *out_poll_fd = -2;
     return MGC_BUSY;
 #else
     (void)timeout_ns;
     return l->desc.dependency_kind == MGC_DEPENDENCY_READY ? MGC_SUCCESS : MGC_UNSUPPORTED_CAPABILITY;
 #endif
 }
-#if MGC_HAVE_PRODUCER_WAKE && MGC_HAVE_NCNN && NCNN_VULKAN && defined(__ANDROID__)
-// Return a duplicated descriptor that poll() can use to wait for this lease's
-// external producer dependency: >= 0 is an active fence, -1 means the fence is
-// already satisfied so only an internal wake can make progress, and -2 means
-// the dependency cannot be inspected and a bounded backstop is required. A
-// satisfied sync-file behind a still-closed cleanup gate must not be polled:
-// poll would return immediately and spin. The gate is opened by an internal
-// call that notifies the session wake instead.
-int dup_producer_poll_fd(MgcLease *l) noexcept
+MgcStatus wait_ready(MgcLease *l, uint64_t timeout_ns)
 {
-    if (!l) return -1;
-    auto *r = l->resource;
-    int copy = -1;
-    {
-        // Dup while holding the resource lock: another thread may close and
-        // reuse the descriptor number between an unlocked read and dup().
-        std::unique_lock<std::mutex> lock(r->mutex, std::try_to_lock);
-        if (!lock.owns_lock()) return -2;
-        if (r->content_invalid) return -1;
-        const int original = (r->external_access_state == 2 || r->external_access_state == 3)
-            ? r->external_access_fd : l->acquire_fd;
-        if (original < 0) return -1;
-        copy = dup(original);
-        if (copy < 0) return -2;
-    }
-    // sync_file_probe: 1 active, 0 satisfied, negative failed/unverifiable.
-    const int status = meguviz_compute_detail::sync_file_probe(copy);
-    if (status != 1) { close(copy); return status == 0 ? -1 : -2; }
-    return copy;
+    return wait_ready_ex(l, timeout_ns, nullptr);
 }
-#elif MGC_HAVE_PRODUCER_WAKE
-inline int dup_producer_poll_fd(MgcLease *) noexcept { return -1; }
-#endif
 #if MGC_HAVE_NCNN && NCNN_VULKAN
 void gpu_batch_observer(void *context, uint64_t, uint32_t event)
 {

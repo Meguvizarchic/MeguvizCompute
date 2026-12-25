@@ -74,6 +74,13 @@ struct GpuOperationWork {
         output=gpu_slice(*scope.views[size_t(output_view)].buffer,int(desc.output->desc.byte_offset/4),int((bytes+3)/4));
         return MGC_SUCCESS;
     }
+    static ncnn::Mat dispatch_1d(const ncnn::VulkanDevice *device, const ncnn::Pipeline *pipeline, uint32_t items) {
+        const uint64_t lsz = std::max<uint32_t>(1u, pipeline->local_size_x());
+        const uint64_t max_groups = std::max<uint32_t>(1u, device->info.max_workgroup_count_x());
+        const uint64_t cap = std::min<uint64_t>(uint64_t(INT32_MAX), max_groups * lsz);
+        const uint32_t width = uint32_t(std::min<uint64_t>(std::max<uint32_t>(1u, items), cap));
+        return ncnn::Mat(int(width), 1, 1, static_cast<void*>(nullptr));
+    }
     static MgcStatus first_batch(void* p,meguviz::NcnnGpuScope& scope) {
         auto& w=*static_cast<GpuOperationWork*>(p);w.callback_entered=true;
         if(domain_is_lost(w.domain))return MGC_DEVICE_LOST;
@@ -98,14 +105,14 @@ struct GpuOperationWork {
             const auto words=uint32_t((w.output_bytes+3)/4);
             const uint32_t values[7]={a->desc.width,a->desc.height,uint32_t(a->desc.row_stride_bytes),b->desc.width,b->desc.height,uint32_t(b->desc.row_stride_bytes),words};
             std::vector<ncnn::vk_constant_type> constants(7);for(size_t i=0;i<7;++i)constants[i].i=int(values[i]);
-            command.record_pipeline(pipeline,{w.input,w.output},{},constants,ncnn::Mat(int(std::min(words,w.domain->device->info.max_workgroup_count_x())),1,1,static_cast<void*>(nullptr)));
+            command.record_pipeline(pipeline,{w.input,w.output},{},constants,dispatch_1d(w.domain->device,pipeline,words));
             if(w.output_view<0)command.record_clone(w.output,w.download,opt);
             return MGC_SUCCESS;
         }
         w.partial.create(int(w.groups*8),size_t(4),1,scope.blob_allocator);
         auto* pipeline=kernel_pipeline(w.domain,reduce_f32_shader);if(!pipeline||w.partial.empty())return MGC_OUT_OF_MEMORY;
         std::vector<ncnn::vk_constant_type> constants(2);constants[0].i=int(w.count);constants[1].i=int(w.groups);
-        command.record_pipeline(pipeline,{w.input,w.partial},{},constants,ncnn::Mat(int(std::min(w.groups,w.domain->device->info.max_workgroup_count_x())),1,1,static_cast<void*>(nullptr)));
+        command.record_pipeline(pipeline,{w.input,w.partial},{},constants,dispatch_1d(w.domain->device,pipeline,w.groups));
         command.record_clone(w.partial,w.summaries,opt);return MGC_SUCCESS;
     }
     MgcStatus summarize() {
@@ -143,7 +150,7 @@ struct GpuOperationWork {
             if(w.output.empty())return MGC_OUT_OF_MEMORY;
             auto* pipeline=kernel_pipeline(w.domain,relu_f32_shader);if(!pipeline)return MGC_INTERNAL_ERROR;
             std::vector<ncnn::vk_constant_type> constants(1);constants[0].i=int(w.count);
-            command.record_pipeline(pipeline,{w.input,w.output},{},constants,ncnn::Mat(int(std::min(w.count,w.domain->device->info.max_workgroup_count_x())),1,1,static_cast<void*>(nullptr)));
+            command.record_pipeline(pipeline,{w.input,w.output},{},constants,dispatch_1d(w.domain->device,pipeline,w.count));
             if(w.output_view<0)command.record_clone(w.output,w.download,opt);
             return MGC_SUCCESS;
         }
@@ -151,7 +158,7 @@ struct GpuOperationWork {
         if(w.output.empty())return MGC_OUT_OF_MEMORY;
         auto* pipeline=kernel_pipeline(w.domain,normalize_f32_shader);if(!pipeline)return MGC_INTERNAL_ERROR;
         std::vector<ncnn::vk_constant_type> constants(3);constants[0].i=int(w.count);constants[1].f=w.statistics.minimum;constants[2].f=w.statistics.maximum;
-        command.record_pipeline(pipeline,{w.input,w.output},{},constants,ncnn::Mat(int(std::min(w.count,w.domain->device->info.max_workgroup_count_x())),1,1,static_cast<void*>(nullptr)));
+        command.record_pipeline(pipeline,{w.input,w.output},{},constants,dispatch_1d(w.domain->device,pipeline,w.count));
         if(w.output_view<0)command.record_clone(w.output,w.download,opt);
         return MGC_SUCCESS;
     }
