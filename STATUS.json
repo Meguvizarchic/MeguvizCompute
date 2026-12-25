@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "MeguvizCompute",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "profile": "bil-rife-ncnn-android",
   "target_gate": "C6",
   "status": "CANDIDATE_HOST_AND_CROSS_BUILD_VERIFIED",

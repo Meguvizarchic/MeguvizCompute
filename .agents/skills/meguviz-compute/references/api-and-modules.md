@@ -1,6 +1,6 @@
 # MeguvizCompute API 与模块速查
 
-本文档整理 `MeguvizCompute` `1.2.2` 的 CMake 构建目标、公共 C ABI、Android `AHardwareBuffer` 接口、Shaderpack 加载接口、内部 `ncnn` 私有 SDK，以及与 `MeguvizMemory` 协同的桥接边界。
+本文档整理 `MeguvizCompute` `1.2.3` 的 CMake 构建目标、公共 C ABI、Android `AHardwareBuffer` 接口、Shaderpack 加载接口、内部 `ncnn` 私有 SDK，以及与 `MeguvizMemory` 协同的桥接边界。
 
 ## 1. 构建要求与预设
 
@@ -25,7 +25,7 @@
 
 ## 2. CMake 导入目标
 
-使用 `find_package(MeguvizCompute 1.2.2 CONFIG REQUIRED)` 导入包后，可按需链接以下目标：
+使用 `find_package(MeguvizCompute 1.2.3 CONFIG REQUIRED)` 导入包后，可按需链接以下目标：
 
 | CMake Target | 类型 | 包含头文件 | 适用场景与限制 |
 | --- | --- | --- | --- |

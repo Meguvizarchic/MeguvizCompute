@@ -2,7 +2,7 @@
 
 # MeguvizCompute
 
-面向 C/C++ 应用的计算库（当前版本 `1.2.2`），提供 CPU 与 Vulkan 后端、有界异步任务和 Android `AHardwareBuffer` 硬件缓冲互操作。
+面向 C/C++ 应用的计算库（当前版本 `1.2.3`），提供 CPU 与 Vulkan 后端、有界异步任务和 Android `AHardwareBuffer` 硬件缓冲互操作。
 
 - 通过资源（`MgcResource`）和读写租约（`MgcLease`）管理缓冲区生命周期，任务完成后再复用输入与输出；支持纯 CPU 参考模式（`-DMGC_WITH_NCNN=OFF`）独立构建与测试。
 - 内建字节拷贝、归一化、ReLU、RGB8 缩放与 Float32 张量统计算子（Vulkan 核声明 `local_size_*_id=233..235` 适配变长 subgroup），并提供统一 `ncnn` 计算与带查询缓存的离线 `MgcShaderpack` 运行时加载入口。
@@ -23,7 +23,7 @@ cmake --install build/reference --config Release --prefix ./sdk
 在调用方将安装目录加入 `CMAKE_PREFIX_PATH`，包含 `<meguviz/compute.h>` 并链接：
 
 ```cmake
-find_package(MeguvizCompute 1.2.2 CONFIG REQUIRED)
+find_package(MeguvizCompute 1.2.3 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE MeguvizCompute::core)
 ```
 
