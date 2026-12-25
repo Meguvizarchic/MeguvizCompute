@@ -435,6 +435,7 @@ int main(int argc, char **argv) {
         CHECK(mgc_session_drain(f.session, five_seconds) == MGC_SUCCESS);
         const auto done = completion(ticket); CHECK(done.status == status && done.terminal == MGC_TERMINAL_FAILED);
         auto info = init<MgcLeaseInfo>(); CHECK(mgc_lease_info(f.destination, &info) == status);
+        CHECK(mgc_lease_wait_ready(f.destination, 0) == status);
         CHECK(mgc_test_guard_pin(f.source) == 1);
         std::puts("PASS failed/unknown producer preserves synthetic pin and invalidates output");
         std::fflush(stdout); std::_Exit(0);
@@ -443,6 +444,7 @@ int main(int argc, char **argv) {
         CHECK(mgc_session_drain(f.session, five_seconds) == MGC_SUCCESS);
         const auto done = completion(ticket); CHECK(done.status == MGC_CANCELLED && done.terminal == MGC_TERMINAL_CANCELLED);
         auto info = init<MgcLeaseInfo>(); CHECK(mgc_lease_info(f.destination, &info) == MGC_CANCELLED);
+        CHECK(mgc_lease_wait_ready(f.destination, 0) == MGC_CANCELLED);
         CHECK(mgc_test_guard_pin(f.source) == 1);
         CHECK(mgc_test_guard_fence(f.source, 7, MGC_SUCCESS) == MGC_SUCCESS);
         CHECK(mgc_test_guard_finish(f.source, 7, MGC_SUCCESS) == MGC_SUCCESS);

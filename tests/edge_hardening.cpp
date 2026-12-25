@@ -308,6 +308,84 @@ int test_shaderpack_and_spirv(MgcDomain *domain)
         CHECK(threw);
     }
 #endif
+    // Round 2 P1-3: manifest abi_version missing major / extra key, descriptor missing set/count,
+    // push_constants missing offset/size, duplicate SPIR-V binding across two IDs,
+    // unterminated OpMemberName, and OOB/zero OpTypeImage SampledType ID must all fail.
+    {
+        auto open_mutated = [&](const char *tag, const std::vector<uint32_t> &spv,
+                                auto mutate_manifest, auto mutate_layout) -> MgcStatus {
+            TempDir dir(tag);
+            const std::string spv_bytes = words_to_bytes(spv);
+            const std::string spv_hash = pd::sha256(spv_bytes);
+            pd::write(dir.path / "shader.spv", spv_bytes);
+            pd::J layout = pd::J::O{
+                {"descriptor_sets",
+                 pd::J::A{pd::J::O{{"binding", int64_t(0)}, {"count", int64_t(1)}, {"set", int64_t(0)}, {"type", int64_t(7)}}}},
+                {"local_size", pd::J::A{int64_t(64), int64_t(1), int64_t(1)}},
+                {"push_constants", pd::J::A{}},
+                {"specialization_constants", pd::J::A{}},
+            };
+            mutate_layout(layout);
+            pd::J refl = pd::J::O{{"entry_point", "main"}, {"layout_abi", layout}};
+            const std::string refl_bytes = pd::dump(refl);
+            pd::write(dir.path / "reflection.json", refl_bytes);
+            pd::J art = pd::J::O{
+                {"effective_options_hash", pd::sha256("{}")},
+                {"entry_point", "main"},
+                {"layout_abi", layout},
+                {"logical_shader_id", "test/r2"},
+                {"reflection_path", "reflection.json"},
+                {"reflection_sha256", pd::sha256(refl_bytes)},
+                {"required_caps", pd::J::A{"1"}},
+                {"spirv_path", "shader.spv"},
+                {"spirv_sha256", spv_hash},
+                {"spirv_size", int64_t(spv_bytes.size())},
+                {"target_env", "vulkan1.0"},
+                {"variant_key", pd::sha256(std::string("v:") + tag)},
+            };
+            pd::J man = pd::J::O{
+                {"abi_version", pd::J::O{{"major", int64_t(0)}, {"minor", int64_t(1)}}},
+                {"artifacts", pd::J::A{art}},
+                {"profile_id", "ncnn-compat"},
+                {"profile_version", "20261020"},
+                {"required_flags", pd::J::A{}},
+                {"schema_version", int64_t(1)},
+                {"source_closure_hash", pd::sha256("source")},
+                {"toolchain_lock_hash", pd::sha256("toolchain")},
+            };
+            mutate_manifest(man);
+            man.obj()["manifest_hash"] = pd::hash(man);
+            pd::write(dir.path / "manifest.json", pd::dump(man));
+            MgcShaderpack *p = nullptr;
+            const auto rc = open_pack(domain, dir.path.string(), &p);
+            if (p) mgc_shaderpack_release(p);
+            return rc;
+        };
+        CHECK(open_mutated("r2_abi_no_major", minimal_spv({}),
+                           [](pd::J &m) { m.obj()["abi_version"] = pd::J::O{{"minor", int64_t(1)}}; },
+                           [](pd::J &) {}) == MGC_ARTIFACT_MISMATCH);
+        CHECK(open_mutated("r2_abi_extra_key", minimal_spv({}),
+                           [](pd::J &m) { m.obj()["abi_version"] = pd::J::O{{"major", int64_t(0)}, {"minor", int64_t(1)}, {"extra", int64_t(1)}}; },
+                           [](pd::J &) {}) == MGC_ARTIFACT_MISMATCH);
+        CHECK(open_mutated("r2_desc_no_set", minimal_spv({}), [](pd::J &) {},
+                           [](pd::J &l) { l.obj()["descriptor_sets"] = pd::J::A{pd::J::O{{"binding", int64_t(0)}, {"count", int64_t(1)}, {"type", int64_t(7)}}}; }) == MGC_ARTIFACT_MISMATCH);
+        CHECK(open_mutated("r2_desc_no_count", minimal_spv({}), [](pd::J &) {},
+                           [](pd::J &l) { l.obj()["descriptor_sets"] = pd::J::A{pd::J::O{{"binding", int64_t(0)}, {"set", int64_t(0)}, {"type", int64_t(7)}}}; }) == MGC_ARTIFACT_MISMATCH);
+        CHECK(open_mutated("r2_push_no_size", minimal_spv({(5u << 16) | 5u, 5u, 0x61726170u, 0x6574656du, 0x00000072u}),
+                           [](pd::J &) {},
+                           [](pd::J &l) { l.obj()["push_constants"] = pd::J::A{pd::J::O{{"offset", int64_t(0)}}}; }) == MGC_ARTIFACT_MISMATCH);
+        CHECK(open_mutated("r2_push_no_offset", minimal_spv({(5u << 16) | 5u, 5u, 0x61726170u, 0x6574656du, 0x00000072u}),
+                           [](pd::J &) {},
+                           [](pd::J &l) { l.obj()["push_constants"] = pd::J::A{pd::J::O{{"size", int64_t(0)}}}; }) == MGC_ARTIFACT_MISMATCH);
+        CHECK(open_mutated("r2_dup_spv_binding", minimal_spv({(4u << 16) | 71u, 3u, 34u, 0u, (4u << 16) | 71u, 3u, 33u, 0u}),
+                           [](pd::J &) {}, [](pd::J &) {}) == MGC_ARTIFACT_MISMATCH);
+        CHECK(open_mutated("r2_unterm_member", minimal_spv({(4u << 16) | 6u, 5u, 0u, 0x41414141u}),
+                           [](pd::J &) {}, [](pd::J &) {}) == MGC_ARTIFACT_MISMATCH);
+        CHECK(open_mutated("r2_oob_img_type", minimal_spv({(9u << 16) | 25u, 4u, 999999u, 1u, 0u, 0u, 0u, 1u, 0u}),
+                           [](pd::J &) {}, [](pd::J &) {}) == MGC_ARTIFACT_MISMATCH);
+        CHECK(open_mutated("r2_zero_img_type", minimal_spv({(9u << 16) | 25u, 4u, 0u, 1u, 0u, 0u, 0u, 1u, 0u}),
+                           [](pd::J &) {}, [](pd::J &) {}) == MGC_ARTIFACT_MISMATCH);
+    }
     return 0;
 }
 
@@ -524,6 +602,209 @@ int test_kernel_numeric_extremes(MgcDomain *domain)
     CHECK(mgc_session_close(s) == MGC_SUCCESS);
     return 0;
 }
+
+int test_aliased_host_and_relu_zero(MgcDomain *domain)
+{
+    auto sd = init<MgcSessionDesc>();
+    sd.max_in_flight = 2;
+    MgcSession *s = nullptr;
+    CHECK(mgc_session_create(domain, &sd, &s) == MGC_SUCCESS);
+
+    struct Arena { std::vector<unsigned char> data; int refs = 1; };
+    auto retain_arena = [](void *p) { ++static_cast<Arena *>(p)->refs; };
+    auto release_arena = [](void *p) { --static_cast<Arena *>(p)->refs; };
+    Arena arena;
+    arena.data.assign(128, 0);
+    for (size_t i = 0; i < 64; ++i) arena.data[i] = static_cast<unsigned char>(i + 1);
+
+    auto import_slice = [&](uint64_t id, size_t offset, uint64_t cap, uint32_t fmt, uint32_t w, uint32_t h,
+                            uint64_t stride, uint32_t access, MgcResource **out_r, MgcLease **out_l) -> int {
+        auto rd = init<MgcResourceDesc>();
+        rd.allocation_id = id;
+        rd.allocation_generation = 1;
+        rd.capacity_bytes = cap;
+        rd.format = fmt;
+        rd.width = w;
+        rd.height = h;
+        rd.row_stride_bytes = stride;
+        auto hd = init<MgcHostMemoryDesc>();
+        hd.data = arena.data.data() + offset;
+        hd.capacity_bytes = cap;
+        hd.access = access;
+        hd.context = &arena;
+        hd.retain = retain_arena;
+        hd.release = release_arena;
+        CHECK(mgc_resource_import_host_v1(domain, &rd, &hd, out_r) == MGC_SUCCESS);
+        auto ld = init<MgcLeaseDesc>();
+        ld.content_id = 1;
+        ld.byte_length = cap;
+        ld.access = access;
+        CHECK(mgc_lease_create(*out_r, &ld, out_l) == MGC_SUCCESS);
+        return 0;
+    };
+
+    // 1. Overlapping COPY must be rejected with MGC_INVALID_ARGUMENT (no memcpy-param-overlap UB).
+    {
+        MgcResource *r1 = nullptr, *r2 = nullptr;
+        MgcLease *l1 = nullptr, *l2 = nullptr;
+        CHECK(import_slice(9001, 0, 32, MGC_FORMAT_BYTES, 0, 0, 0, MGC_ACCESS_READ, &r1, &l1) == 0);
+        CHECK(import_slice(9002, 4, 32, MGC_FORMAT_BYTES, 0, 0, 0, MGC_ACCESS_WRITE, &r2, &l2) == 0);
+        auto sub = init<MgcSubmitDesc>();
+        sub.operation = MGC_OPERATION_COPY;
+        sub.input = l1;
+        sub.output = l2;
+        sub.byte_count = 32;
+        MgcTicket *t = reinterpret_cast<MgcTicket *>(1);
+        CHECK(mgc_submit(s, &sub, &t) == MGC_INVALID_ARGUMENT && t == nullptr);
+        mgc_lease_release(l1);
+        mgc_lease_release(l2);
+        mgc_resource_release(r1);
+        mgc_resource_release(r2);
+    }
+
+    // 2. Overlapping FLOAT32 ops (NORMALIZE_F32, RELU_F32, STATISTICS_F32) must be rejected.
+    {
+        MgcResource *r1 = nullptr, *r2 = nullptr;
+        MgcLease *l1 = nullptr, *l2 = nullptr;
+        CHECK(import_slice(9003, 0, 64, MGC_FORMAT_FLOAT32, 0, 0, 0, MGC_ACCESS_READ, &r1, &l1) == 0);
+        CHECK(import_slice(9004, 16, 64, MGC_FORMAT_FLOAT32, 0, 0, 0, MGC_ACCESS_WRITE, &r2, &l2) == 0);
+        for (uint32_t op : {MGC_OPERATION_NORMALIZE_F32, MGC_OPERATION_RELU_F32, MGC_OPERATION_STATISTICS_F32})
+        {
+            auto sub = init<MgcSubmitDesc>();
+            sub.operation = op;
+            sub.input = l1;
+            sub.output = l2;
+            sub.byte_count = 32;
+            MgcTicket *t = reinterpret_cast<MgcTicket *>(1);
+            CHECK(mgc_submit(s, &sub, &t) == MGC_INVALID_ARGUMENT && t == nullptr);
+        }
+        mgc_lease_release(l1);
+        mgc_lease_release(l2);
+        mgc_resource_release(r1);
+        mgc_resource_release(r2);
+    }
+
+    // 3. Same-buffer aliased RESIZE_RGB8 must be rejected.
+    {
+        MgcResource *r1 = nullptr, *r2 = nullptr;
+        MgcLease *l1 = nullptr, *l2 = nullptr;
+        CHECK(import_slice(9005, 0, 48, MGC_FORMAT_RGB8, 4, 4, 12, MGC_ACCESS_READ, &r1, &l1) == 0);
+        CHECK(import_slice(9006, 0, 48, MGC_FORMAT_RGB8, 4, 4, 12, MGC_ACCESS_WRITE, &r2, &l2) == 0);
+        auto sub = init<MgcSubmitDesc>();
+        sub.operation = MGC_OPERATION_RESIZE_RGB8;
+        sub.input = l1;
+        sub.output = l2;
+        MgcTicket *t = reinterpret_cast<MgcTicket *>(1);
+        CHECK(mgc_submit(s, &sub, &t) == MGC_INVALID_ARGUMENT && t == nullptr);
+        mgc_lease_release(l1);
+        mgc_lease_release(l2);
+        mgc_resource_release(r1);
+        mgc_resource_release(r2);
+    }
+
+    // 4. Adjacent disjoint slices of the same external host arena remain permitted and copy cleanly.
+    {
+        MgcResource *r1 = nullptr, *r2 = nullptr;
+        MgcLease *l1 = nullptr, *l2 = nullptr;
+        CHECK(import_slice(9007, 0, 32, MGC_FORMAT_BYTES, 0, 0, 0, MGC_ACCESS_READ, &r1, &l1) == 0);
+        CHECK(import_slice(9008, 32, 32, MGC_FORMAT_BYTES, 0, 0, 0, MGC_ACCESS_WRITE, &r2, &l2) == 0);
+        auto sub = init<MgcSubmitDesc>();
+        sub.operation = MGC_OPERATION_COPY;
+        sub.input = l1;
+        sub.output = l2;
+        sub.byte_count = 32;
+        mgc_lease_retain(l1);
+        mgc_lease_retain(l2);
+        MgcTicket *t = nullptr;
+        CHECK(mgc_submit(s, &sub, &t) == MGC_ACCEPTED && t != nullptr);
+        CHECK(mgc_session_drain(s, 5000000000ULL) == MGC_SUCCESS);
+        auto c = init<MgcCompletion>();
+        CHECK(mgc_ticket_query(t, &c) == MGC_SUCCESS && c.status == MGC_SUCCESS);
+        CHECK(std::memcmp(arena.data.data(), arena.data.data() + 32, 32) == 0);
+        mgc_ticket_release(t);
+        mgc_lease_release(l1);
+        mgc_lease_release(l2);
+        mgc_resource_release(r1);
+        mgc_resource_release(r2);
+    }
+
+    CHECK(arena.refs == 1);
+    CHECK(mgc_session_close(s) == MGC_SUCCESS);
+
+    // 5. When MGC_PROVIDER_NCNN_CPU is compiled in, RELU_F32(-0.0f) must canonicalize to +0.0f.
+    {
+        auto nrd = init<MgcRuntimeDesc>();
+        nrd.provider = MGC_PROVIDER_NCNN_CPU;
+        nrd.memory_budget_bytes = 1024 * 1024;
+        MgcRuntime *nrt = nullptr;
+        const auto rc = mgc_runtime_create(&nrd, &nrt);
+        if (rc == MGC_SUCCESS)
+        {
+            auto ndd = init<MgcDomainDesc>();
+            MgcDomain *ndom = nullptr;
+            MgcSession *ns = nullptr;
+            CHECK(mgc_domain_acquire(nrt, &ndd, &ndom) == MGC_SUCCESS);
+            auto nsd = init<MgcSessionDesc>();
+            nsd.max_in_flight = 1;
+            CHECK(mgc_session_create(ndom, &nsd, &ns) == MGC_SUCCESS);
+            MgcResource *ri = nullptr, *ro = nullptr;
+            MgcLease *wi = nullptr, *in = nullptr, *out = nullptr;
+            auto res = init<MgcResourceDesc>();
+            res.capacity_bytes = 16;
+            res.format = MGC_FORMAT_FLOAT32;
+            CHECK(mgc_resource_create(ndom, &res, &ri) == MGC_SUCCESS);
+            CHECK(mgc_resource_create(ndom, &res, &ro) == MGC_SUCCESS);
+            auto ld = init<MgcLeaseDesc>();
+            ld.content_id = 1;
+            ld.byte_length = 16;
+            ld.access = MGC_ACCESS_WRITE;
+            CHECK(mgc_lease_create(ri, &ld, &wi) == MGC_SUCCESS);
+            void *p = nullptr;
+            uint64_t n = 0;
+            CHECK(mgc_lease_map(wi, &p, &n) == MGC_SUCCESS);
+            const float input_vals[4] = {-1.0f, -0.0f, 0.0f, 2.5f};
+            std::memcpy(p, input_vals, sizeof(input_vals));
+            CHECK(mgc_lease_unmap(wi) == MGC_SUCCESS);
+            CHECK(mgc_lease_publish_read(wi, &in) == MGC_SUCCESS);
+            mgc_lease_release(wi);
+            CHECK(mgc_lease_create(ro, &ld, &out) == MGC_SUCCESS);
+            auto sub = init<MgcSubmitDesc>();
+            sub.operation = MGC_OPERATION_RELU_F32;
+            sub.input = in;
+            sub.output = out;
+            sub.byte_count = 16;
+            mgc_lease_retain(in);
+            mgc_lease_retain(out);
+            MgcTicket *t = nullptr;
+            CHECK(mgc_submit(ns, &sub, &t) == MGC_ACCEPTED && t != nullptr);
+            CHECK(mgc_session_drain(ns, 5000000000ULL) == MGC_SUCCESS);
+            auto c = init<MgcCompletion>();
+            CHECK(mgc_ticket_query(t, &c) == MGC_SUCCESS && c.status == MGC_SUCCESS);
+            CHECK(mgc_lease_map(out, &p, &n) == MGC_SUCCESS);
+            uint32_t bits[4]{};
+            std::memcpy(bits, p, sizeof(bits));
+            CHECK(mgc_lease_unmap(out) == MGC_SUCCESS);
+            CHECK(bits[0] == 0u && bits[1] == 0u && bits[2] == 0u);
+            float v3 = 0.f;
+            std::memcpy(&v3, &bits[3], 4);
+            CHECK(v3 == 2.5f);
+            mgc_ticket_release(t);
+            mgc_lease_release(in);
+            mgc_lease_release(out);
+            mgc_resource_release(ri);
+            mgc_resource_release(ro);
+            CHECK(mgc_session_close(ns) == MGC_SUCCESS);
+            mgc_domain_release(ndom);
+            CHECK(mgc_runtime_close(nrt) == MGC_SUCCESS);
+            mgc_runtime_release(nrt);
+        }
+        else
+        {
+            CHECK(rc == MGC_UNSUPPORTED_CAPABILITY);
+        }
+    }
+    return 0;
+}
 } // namespace
 
 int main()
@@ -540,6 +821,7 @@ int main()
     CHECK(test_shaderpack_and_spirv(domain) == 0);
     CHECK(test_drain_boundaries(domain) == 0);
     CHECK(test_kernel_numeric_extremes(domain) == 0);
+    CHECK(test_aliased_host_and_relu_zero(domain) == 0);
 
     mgc_domain_release(domain);
     CHECK(mgc_runtime_close(runtime) == MGC_SUCCESS);

@@ -156,10 +156,14 @@ private:
                 VkResult rc = ncnn::vkResetFences(vk, 1, &fence_);
                 if (rc == VK_SUCCESS) rc = ncnn::vkResetCommandPool(vk, pool_, 0);
                 if (rc == VK_SUCCESS) {
-                    std::lock_guard<std::mutex> lock(resource_->domain->ahb_transition_pool_mutex);
-                    if (resource_->domain->ahb_transition_pool.size() < 8) {
-                        resource_->domain->ahb_transition_pool.push_back({pool_, command_, fence_});
-                        recycled = true;
+                    try {
+                        std::lock_guard<std::mutex> lock(resource_->domain->ahb_transition_pool_mutex);
+                        if (resource_->domain->ahb_transition_pool.size() < 8) {
+                            resource_->domain->ahb_transition_pool.push_back({pool_, command_, fence_});
+                            recycled = true;
+                        }
+                    } catch (...) {
+                        recycled = false;
                     }
                 } else if (rc == VK_ERROR_DEVICE_LOST) {
                     remember(MGC_DEVICE_LOST);

@@ -109,6 +109,7 @@ int main(){
         auto lost=state(first),lost_peer=state(peer);CHECK(lost.lost&&lost.device_retired&&lost_peer.lost&&lost_peer.device_retired);
         MgcLease* forbidden=nullptr;CHECK(mgc_lease_publish_read(failed_output.lease,&forbidden)==MGC_DEVICE_LOST&&!forbidden);
         void* p=nullptr;uint64_t n=0;CHECK(mgc_lease_map(failed_output.lease,&p,&n)==MGC_DEVICE_LOST&&!p);
+        CHECK(mgc_lease_wait_ready(failed_output.lease,0)==MGC_DEVICE_LOST);
         Callback rejected;MgcTicket* no_ticket=nullptr;
         CHECK(submit(original,old_gpu.lease,failed_output.lease,rejected,&no_ticket)==MGC_DEVICE_LOST&&!no_ticket&&rejected.calls==0);
         CHECK(mgc_domain_acquire(runtime,&dd,&fresh)==MGC_SUCCESS&&fresh);

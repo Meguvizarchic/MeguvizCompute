@@ -35,7 +35,8 @@ public:
         properties.pNext = &format;
         if (!device->vkGetAndroidHardwareBufferPropertiesANDROID) return;
         last_result = device->vkGetAndroidHardwareBufferPropertiesANDROID(device->vkdevice(), buffer, &properties);
-        valid = last_result == VK_SUCCESS && format.format == VK_FORMAT_R8G8B8A8_UNORM &&
+        valid = last_result == VK_SUCCESS && properties.allocationSize <= SIZE_MAX &&
+                format.format == VK_FORMAT_R8G8B8A8_UNORM &&
                 (format.formatFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
                 (format.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
     }
@@ -86,7 +87,7 @@ public:
         if (last_result != VK_SUCCESS)
         { ncnn::vkDestroyImage(vkdev->vkdevice(), p->image, nullptr); ncnn::vkFreeMemory(vkdev->vkdevice(), p->memory, nullptr); return nullptr; }
         p->width = w; p->height = h; p->depth = 1; p->format = image.format;
-        p->bind_capacity = properties.allocationSize;
+        p->bind_capacity = static_cast<size_t>(properties.allocationSize);
         p->memory_type_index = memory.memoryTypeIndex;
         p->image_layout = VK_IMAGE_LAYOUT_GENERAL;
         p->stage_flags = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
