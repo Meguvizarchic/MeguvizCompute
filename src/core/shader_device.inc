@@ -116,7 +116,7 @@ struct EnabledShaderDevice {
         if(s=="SPV_KHR_16bit_storage")return s16;
         if(s=="SPV_KHR_8bit_storage")return s8;
         if(s=="SPV_KHR_storage_buffer_storage_class")return device->enabled_api_version()>=VK_MAKE_VERSION(1,1,0)||device->extension_enabled("VK_KHR_storage_buffer_storage_class");
-        if(s=="SPV_KHR_float_controls")return capability(4464);
+        if(s=="SPV_KHR_float_controls")return device->enabled_api_version()>=VK_MAKE_VERSION(1,2,0)||device->extension_enabled("VK_KHR_shader_float_controls");
         if(s=="SPV_KHR_vulkan_memory_model")return capability(5345);
         if(s=="SPV_KHR_cooperative_matrix")return capability(6022);
         if(s=="SPV_NV_cooperative_matrix")return capability(5357);
@@ -196,7 +196,7 @@ void device_shader_check(const ncnn::VulkanDevice *device,const Artifact &a,cons
     pd::require(buffers<=limits.maxPerStageDescriptorStorageBuffers&&storage_images<=limits.maxPerStageDescriptorStorageImages&&
         sampled_images<=limits.maxPerStageDescriptorSampledImages&&sampled_images<=limits.maxPerStageDescriptorSamplers&&
         buffers+storage_images+sampled_images<=limits.maxPerStageResources,3,"descriptor_device_limits");
-    for(auto &p:a.layout.at("push_constants").arr())pd::require(p.number("offset")==0&&uint64_t(p.at("size").num())<=limits.maxPushConstantsSize,3,"push_constant_limit");
+    for(auto &p:a.layout.at("push_constants").arr())pd::require(p.at("offset").num()==0&&p.at("size").num()>=0&&uint64_t(p.at("size").num())<=limits.maxPushConstantsSize,3,"push_constant_limit");
     const auto &w=a.words;
     std::map<uint32_t,std::vector<uint32_t>> types;
     std::map<uint32_t,uint64_t> constants;

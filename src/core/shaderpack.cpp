@@ -61,14 +61,14 @@ void interface_check(Artifact &a,const pd::J &meta,uint32_t profile) {
         if(op==17){pd::require(count==2,4,"spirv_capability_operand");a.capabilities.insert(w[p+1]);}
         // Protect every ID/operand that the pinned ncnn named parser indexes.
         if(op==5||op==6||op==25||op==27||op==32||op==59||op==71)
-            pd::require(count>=2&&w[p+1]<w[3],4,"spirv_id_bound");
+            pd::require(count>=2&&w[p+1]&&w[p+1]<w[3],4,"spirv_id_bound");
         if(op==5)pd::require(count>=3,4,"spirv_name_length");
-        if(op==6)pd::require(count>=4,4,"spirv_member_length");
-        if(op==23||op==24)pd::require(count==4&&w[p+1]<w[3]&&w[p+2]<w[3],4,"spirv_type_length");
-        if(op==25)pd::require(count>=9,4,"spirv_image_length");
-        if(op==27)pd::require(count==3&&w[p+2]<w[3],4,"spirv_sampled_image");
-        if(op==32)pd::require(count==4&&w[p+3]<w[3],4,"spirv_pointer_id");
-        if(op==59)pd::require(count>=4&&w[p+2]<w[3],4,"spirv_variable_id");
+        if(op==6){pd::require(count>=4,4,"spirv_member_length");(void)spv_text(w.data()+p+3,count-3);}
+        if(op==23||op==24)pd::require(count==4&&w[p+1]&&w[p+1]<w[3]&&w[p+2]&&w[p+2]<w[3],4,"spirv_type_length");
+        if(op==25)pd::require(count>=9&&w[p+2]&&w[p+2]<w[3],4,"spirv_image_length");
+        if(op==27)pd::require(count==3&&w[p+2]&&w[p+2]<w[3],4,"spirv_sampled_image");
+        if(op==32)pd::require(count==4&&w[p+3]&&w[p+3]<w[3],4,"spirv_pointer_id");
+        if(op==59)pd::require(count>=4&&w[p+2]&&w[p+2]<w[3],4,"spirv_variable_id");
         if(op==71){pd::require(count>=3,4,"spirv_decoration_length");if(w[p+2]==1||w[p+2]==33||w[p+2]==34)pd::require(count==4,4,"spirv_decoration_length");if(w[p+2]==33)pd::require(profile!=MGC_SHADER_PROFILE_NCNN_COMPAT||w[p+3]<16,4,"spirv_binding_limit");}
         if(op==5&&count>=3)names[w[p+1]]=spv_text(w.data()+p+2,count-2);
         if(op==6&&count>=4)members[w[p+1]].insert(w[p+2]);
@@ -86,15 +86,15 @@ void interface_check(Artifact &a,const pd::J &meta,uint32_t profile) {
     pd::require(meta.at("entry_point").str()=="main",3,"ncnn_entry_target");
     auto &bindings=meta.at("layout_abi").at("descriptor_sets").arr();pd::require(bindings.size()<=16,4,"ncnn_binding_limit");
     std::set<uint32_t> actual,claimed;
-    for(auto&[id,d]:decorations)if(d.count(33)){pd::require(d.at(33)<16&&d.count(34)&&d.at(34)==0,4,"ncnn_set");actual.insert(d.at(33));}
-    for(auto &b:bindings){const int64_t binding=b.at("binding").num();pd::require(b.number("set")==0&&b.number("count")==1&&binding>=0&&binding<16,4,"ncnn_descriptor");claimed.insert(uint32_t(binding));}
+    for(auto&[id,d]:decorations)if(d.count(33)){pd::require(d.at(33)<16&&d.count(34)&&d.at(34)==0,4,"ncnn_set");pd::require(actual.insert(d.at(33)).second,4,"duplicate_binding");}
+    for(auto &b:bindings){const int64_t binding=b.at("binding").num();pd::require(b.at("set").num()==0&&b.at("count").num()==1&&binding>=0&&binding<16,4,"ncnn_descriptor");claimed.insert(uint32_t(binding));}
     pd::require(actual==claimed&&claimed.size()==bindings.size(),4,"descriptor_reflection");
     for(uint32_t i=0;i<bindings.size();++i)pd::require(claimed.count(i),4,"ncnn_binding_gap");
     auto &pushes=meta.at("layout_abi").at("push_constants").arr();
     if(!pushes.empty()){
         pd::require(pushes.size()==1,4,"ncnn_push_count");size_t named_count=0;uint32_t id=0;
         for(auto &[i,name]:names)if(name=="parameter"){++named_count;id=i;}
-        pd::require(named_count==1&&pushes[0].number("size")==int64_t(members[id].size()*4),4,"ncnn_named_parameter");
+        pd::require(named_count==1&&pushes[0].at("offset").num()==0&&pushes[0].at("size").num()==int64_t(members[id].size()*4),4,"ncnn_named_parameter");
     }
     auto &spec=meta.at("layout_abi").at("specialization_constants").arr();
     std::set<int64_t> ids;
@@ -201,7 +201,9 @@ MgcStatus mgc_shaderpack_open(MgcDomain *domain,const MgcShaderpackDesc *input,M
         std::string path(d.root_path_utf8,d.root_path_length);pd::require(path.find('\0')==std::string::npos&&pd::utf8(path),4,"root_path");
         auto root=std::filesystem::u8path(path);auto m=pd::load(pd::within(root,"manifest.json"));
         pd::keys(m,{"schema_version","abi_version","profile_id","profile_version","required_flags","source_closure_hash","toolchain_lock_hash","artifacts","manifest_hash"});
-        pd::require(m.at("schema_version").num()==1&&m.at("abi_version").number("major")==0&&m.at("abi_version").number("minor")>=1,4,"manifest_abi");
+        const auto &abi=m.at("abi_version");
+        pd::keys(abi,{"major","minor"});
+        pd::require(m.at("schema_version").num()==1&&abi.at("major").num()==0&&abi.at("minor").num()>=1,4,"manifest_abi");
         pd::require(m.at("required_flags").arr().empty(),4,"required_flags");
         pd::require(m.at("profile_id").str()==(d.profile==1?"ncnn-compat":"native-vulkan"),4,"profile");
         pd::require(m.at("profile_version").str()==(d.profile==MGC_SHADER_PROFILE_NCNN_COMPAT?"20261020":"1"),4,"profile_version");

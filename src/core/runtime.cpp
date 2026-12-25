@@ -539,7 +539,7 @@ std::recursive_mutex &domain_slot(MgcDomain *domain) {
 #endif
     return domain->cpu_execution_slot;
 }
-MgcStatus domain_admission(MgcDomain *domain) {
+MgcStatus domain_admission([[maybe_unused]] MgcDomain *domain) {
 #if MGC_HAVE_NCNN && NCNN_VULKAN
     if(domain->admission&&domain->admission->lost.load()){
         // Owners may enter only to retire their lost-device state; all such
@@ -752,6 +752,7 @@ void record_event(MgcTicket *t, uint32_t kind, uint64_t batch)
     e.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     t->events.push_back(e);
 }
+#if MGC_HAVE_NCNN && NCNN_VULKAN
 void observe_gpu(MgcTicket *t, uint64_t ns, uint32_t observed, uint32_t bits, uint32_t period)
 {
     if (!t || !(t->measurement_flags & MGC_MEASURE_GPU_TIMESTAMPS)) return;
@@ -764,6 +765,7 @@ void observe_gpu(MgcTicket *t, uint64_t ns, uint32_t observed, uint32_t bits, ui
     t->gpu_bits = bits; t->gpu_period = period; t->gpu_ns += ns; ++t->gpu_observed_batches;
     if (active_domain) active_domain->timestamp_probe = MGC_SUCCESS;
 }
+#endif
 void allocation_change(MgcDomain *domain, uint64_t bytes, bool imported, bool add)
 {
     for (auto *stats : {&domain->runtime->allocation_stats, &domain->allocation_stats}) {
@@ -808,6 +810,18 @@ MgcStatus validate_lease(MgcSession *s, MgcLease *l)
         return MGC_INCOMPATIBLE_DOMAIN;
     return MGC_SUCCESS;
 }
+bool host_ranges_overlap(const MgcLease *a, uint64_t a_bytes, const MgcLease *b, uint64_t b_bytes) noexcept
+{
+    if (a->resource->desc.usage || b->resource->desc.usage || !a_bytes || !b_bytes)
+        return false;
+    const auto *p1 = a->resource->host_data();
+    const auto *p2 = b->resource->host_data();
+    if (!p1 || !p2)
+        return false;
+    const auto begin1 = reinterpret_cast<std::uintptr_t>(p1 + a->desc.byte_offset);
+    const auto begin2 = reinterpret_cast<std::uintptr_t>(p2 + b->desc.byte_offset);
+    return begin1 < begin2 ? (begin2 - begin1 < a_bytes) : (begin1 - begin2 < b_bytes);
+}
 MgcStatus operation_valid(const MgcSubmitDesc &d)
 {
     if (!d.input || !d.output)
@@ -828,10 +842,11 @@ MgcStatus operation_valid(const MgcSubmitDesc &d)
     if (a_access != MGC_ACCESS_READ || b_access != MGC_ACCESS_WRITE)
         return MGC_INVALID_ARGUMENT;
     if (d.operation == MGC_OPERATION_COPY)
-        return d.byte_count && d.byte_count <= a->desc.byte_length &&
-                       d.byte_count <= b->desc.byte_length
-                   ? MGC_SUCCESS
-                   : MGC_INVALID_ARGUMENT;
+    {
+        if (!d.byte_count || d.byte_count > a->desc.byte_length || d.byte_count > b->desc.byte_length)
+            return MGC_INVALID_ARGUMENT;
+        return host_ranges_overlap(a, d.byte_count, b, d.byte_count) ? MGC_INVALID_ARGUMENT : MGC_SUCCESS;
+    }
     if (d.operation == MGC_OPERATION_NORMALIZE_F32 || d.operation == MGC_OPERATION_STATISTICS_F32 ||
         d.operation == MGC_OPERATION_RELU_F32)
     {
@@ -842,7 +857,7 @@ MgcStatus operation_valid(const MgcSubmitDesc &d)
             d.operation == MGC_OPERATION_STATISTICS_F32 ? sizeof(MgcStatisticsF32) : d.byte_count;
         if (needed > b->desc.byte_length)
             return MGC_INVALID_ARGUMENT;
-        return MGC_SUCCESS;
+        return host_ranges_overlap(a, d.byte_count, b, needed) ? MGC_INVALID_ARGUMENT : MGC_SUCCESS;
     }
     if (d.operation == MGC_OPERATION_RESIZE_RGB8)
     {
@@ -857,9 +872,12 @@ MgcStatus operation_valid(const MgcSubmitDesc &d)
                    v.height <= UINT64_MAX / v.row_stride_bytes &&
                    uint64_t(v.height) * v.row_stride_bytes <= n;
         };
-        return valid(x, a->desc.byte_length) && valid(y, b->desc.byte_length)
-                   ? MGC_SUCCESS
-                   : MGC_INVALID_ARGUMENT;
+        if (!valid(x, a->desc.byte_length) || !valid(y, b->desc.byte_length))
+            return MGC_INVALID_ARGUMENT;
+        return host_ranges_overlap(a, uint64_t(x.height) * x.row_stride_bytes,
+                                   b, uint64_t(y.height) * y.row_stride_bytes)
+                   ? MGC_INVALID_ARGUMENT
+                   : MGC_SUCCESS;
     }
     return MGC_UNSUPPORTED_CAPABILITY;
 }
@@ -961,7 +979,12 @@ MgcStatus run_operation(MgcTicket *t)
                 if (output.dims != 1 || output.w != static_cast<int>(st.count) ||
                     output.elempack != 1 || output.total() < st.count || output.elemsize != 4)
                     return MGC_INTERNAL_ERROR;
-                std::memcpy(dst, output.data, static_cast<size_t>(d.byte_count));
+                const auto *values = static_cast<const float *>(output.data);
+                for (uint64_t i = 0; i < st.count; ++i)
+                {
+                    float v = values[i] == 0.f ? 0.f : values[i];
+                    std::memcpy(dst + i * 4, &v, 4);
+                }
                 return MGC_SUCCESS;
             }
 #endif
@@ -1053,7 +1076,7 @@ inline void close_poll_fd(int) noexcept {}
 // ticket contributes a duplicated fence descriptor so the worker can block on
 // the kernel fence instead of a timer. Resource locks are taken only inside
 // the probe helpers; the caller must not hold the session lock.
-ProducerGateResult probe_producer_gate(MgcTicket *t, [[maybe_unused]] std::vector<int> &poll_fds) noexcept
+ProducerGateResult probe_producer_gate([[maybe_unused]] MgcTicket *t, [[maybe_unused]] std::vector<int> &poll_fds) noexcept
 {
     ProducerGateResult result;
     result.status = MGC_CANCELLED;
@@ -2146,6 +2169,19 @@ extern "C"
         try
         {
             auto lease = std::make_unique<MgcLease>();
+            bool retained_content = false;
+            if (d.retain_content)
+            {
+                try { d.retain_content(d.content_context); retained_content = true; }
+                catch (...) { return MGC_INTERNAL_ERROR; }
+            }
+            struct RetainGuard
+            {
+                MgcContextFn release = nullptr;
+                void *context = nullptr;
+                bool active = false;
+                ~RetainGuard() { if (active) invoke_context(release, context); }
+            } retain_guard{d.release_content, d.content_context, retained_content};
             {
             std::unique_lock<std::mutex> lock(r->mutex, std::try_to_lock);
             if (!lock.owns_lock()) return MGC_BUSY;
@@ -2186,7 +2222,7 @@ extern "C"
 #endif
             mgc_resource_retain(r);
             }
-            invoke_context(d.retain_content, d.content_context);
+            retain_guard.active = false;
             *out = lease.release();
             return MGC_SUCCESS;
         }

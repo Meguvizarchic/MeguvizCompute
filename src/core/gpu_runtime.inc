@@ -132,8 +132,8 @@ MgcStatus wait_ready_ex(MgcLease *l, uint64_t timeout_ns, int *out_poll_fd)
     for (unsigned attempt = 0; attempt < 8; ++attempt) {
         int copy = -1, original = -1;
         bool external = false;
-        uint64_t generation = 0;
-        uint32_t access_state = 0;
+        [[maybe_unused]] uint64_t generation = 0;
+        [[maybe_unused]] uint32_t access_state = 0;
         {
             std::unique_lock<std::mutex> lock(r->mutex, std::try_to_lock);
             if (!lock.owns_lock()) {
@@ -247,6 +247,8 @@ MgcStatus wait_ready_ex(MgcLease *l, uint64_t timeout_ns, int *out_poll_fd)
     return MGC_BUSY;
 #else
     (void)timeout_ns;
+    std::lock_guard<std::mutex> lock(l->resource->mutex);
+    if (l->resource->content_invalid) return l->resource->content_failure;
     return l->desc.dependency_kind == MGC_DEPENDENCY_READY ? MGC_SUCCESS : MGC_UNSUPPORTED_CAPABILITY;
 #endif
 }

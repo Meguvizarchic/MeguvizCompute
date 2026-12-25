@@ -430,6 +430,49 @@ bool case_worker_pending_no_alloc()
     return ok;
 }
 
+bool case_lease_retain_content()
+{
+    Fixture f;
+    if (!f.create()) return false;
+    auto rd = init<MgcResourceDesc>();
+    rd.capacity_bytes = 16;
+    rd.format = MGC_FORMAT_BYTES;
+    MgcResource *res = nullptr;
+    if (mgc_resource_create(f.domain, &rd, &res) != MGC_SUCCESS) return false;
+    struct ContentCtx { int retains = 0, releases = 0; bool should_throw = false; };
+    auto retain_cb = [](void *p) {
+        auto &c = *static_cast<ContentCtx *>(p);
+        ++c.retains;
+        if (c.should_throw) throw std::runtime_error("content_retain_failed");
+    };
+    auto release_cb = [](void *p) { ++static_cast<ContentCtx *>(p)->releases; };
+    ContentCtx ctx;
+    ctx.should_throw = true;
+    auto ld = init<MgcLeaseDesc>();
+    ld.content_id = 1;
+    ld.byte_length = 16;
+    ld.access = MGC_ACCESS_WRITE;
+    ld.content_context = &ctx;
+    ld.retain_content = retain_cb;
+    ld.release_content = release_cb;
+    MgcLease *lease = reinterpret_cast<MgcLease *>(1);
+    const auto rc_throw = mgc_lease_create(res, &ld, &lease);
+    bool ok = rc_throw == MGC_INTERNAL_ERROR && lease == nullptr && ctx.retains == 1 && ctx.releases == 0;
+    // Failed retain must not mutate resource content_id or writer count; retrying with same content_id=1 must succeed.
+    ctx.should_throw = false;
+    const auto rc_ok = mgc_lease_create(res, &ld, &lease);
+    ok = ok && rc_ok == MGC_SUCCESS && lease != nullptr && ctx.retains == 2 && ctx.releases == 0;
+    // A second conflicting WRITE lease must reject with MGC_BUSY and balance retain/release.
+    MgcLease *busy = reinterpret_cast<MgcLease *>(1);
+    ld.content_id = 2;
+    const auto rc_busy = mgc_lease_create(res, &ld, &busy);
+    ok = ok && rc_busy == MGC_BUSY && busy == nullptr && ctx.retains == 3 && ctx.releases == 1;
+    if (lease) mgc_lease_release(lease);
+    ok = ok && ctx.releases == 2;
+    mgc_resource_release(res);
+    return f.finish() && ok;
+}
+
 int main()
 {
     const bool close = case_close();
@@ -442,19 +485,22 @@ int main()
     const bool publish_in_retain = case_publish_read_in_retain();
     const bool concurrent_publish = case_concurrent_publish_read();
     const bool worker_no_alloc = case_worker_pending_no_alloc();
+    const bool lease_retain_content = case_lease_retain_content();
     std::printf("{\"retain_close\":%s,\"retain_drain_nested_submit\":%s,\"concurrent_close\":%s,"
                 "\"throw_before_retain\":%s,\"public_rejected_lease_ownership\":%s,"
                 "\"public_acceptance_failure\":%s,\"private_acceptance_failure\":%s,"
                 "\"publish_read_in_retain\":%s,\"concurrent_publish_read\":%s,"
-                "\"worker_pending_no_alloc\":%s}\n",
+                "\"worker_pending_no_alloc\":%s,\"lease_retain_content\":%s}\n",
                 close ? "true" : "false", nested ? "true" : "false", concurrent ? "true" : "false",
                 exception ? "true" : "false", public_rejection ? "true" : "false",
                 public_acceptance_failure ? "true" : "false",
                 private_acceptance_failure ? "true" : "false",
                 publish_in_retain ? "true" : "false",
                 concurrent_publish ? "true" : "false",
-                worker_no_alloc ? "true" : "false");
+                worker_no_alloc ? "true" : "false",
+                lease_retain_content ? "true" : "false");
     return close && nested && concurrent && exception && public_rejection &&
                    public_acceptance_failure && private_acceptance_failure &&
-                   publish_in_retain && concurrent_publish && worker_no_alloc ? 0 : 1;
+                   publish_in_retain && concurrent_publish && worker_no_alloc &&
+                   lease_retain_content ? 0 : 1;
 }
