@@ -30,8 +30,15 @@
         MgcAndroidImportDesc d{};
         auto rc = read_desc(input, d, offsetof(MgcAndroidImportDesc, reserved));
         if (rc) return rc;
-        if (input->header.struct_size > offsetof(MgcAndroidImportDesc, content_context) &&
-            input->header.struct_size < offsetof(MgcAndroidImportDesc, release_content) + sizeof(d.release_content))
+        const auto size = input->header.struct_size;
+        for (auto field : {std::pair<size_t, size_t>{offsetof(MgcAndroidImportDesc, layout), sizeof(d.layout)},
+                           {offsetof(MgcAndroidImportDesc, external_queue_family), sizeof(d.external_queue_family)},
+                           {offsetof(MgcAndroidImportDesc, sync_mode), sizeof(d.sync_mode)},
+                           {offsetof(MgcAndroidImportDesc, reserved_tail), sizeof(d.reserved_tail)}})
+            if (size > field.first && size < field.first + field.second)
+                return MGC_UNSUPPORTED_ABI;
+        if (size > offsetof(MgcAndroidImportDesc, content_context) &&
+            size < offsetof(MgcAndroidImportDesc, release_content) + sizeof(d.release_content))
             return MGC_UNSUPPORTED_ABI;
         rc = flags(d.required_flags, d.reserved, sizeof(d.reserved));
         if (rc) return rc;

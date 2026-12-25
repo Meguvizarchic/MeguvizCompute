@@ -65,7 +65,7 @@ void interface_check(Artifact &a,const pd::J &meta,uint32_t profile) {
         if(op==27)pd::require(count==3&&w[p+2]<w[3],4,"spirv_sampled_image");
         if(op==32)pd::require(count==4&&w[p+3]<w[3],4,"spirv_pointer_id");
         if(op==59)pd::require(count>=4&&w[p+2]<w[3],4,"spirv_variable_id");
-        if(op==71){pd::require(count>=3&&p+3<w.size(),4,"spirv_decoration_length");if(w[p+2]==33)pd::require(count==4&&w[p+3]<16,4,"spirv_binding_limit");}
+        if(op==71){pd::require(count>=3&&p+3<w.size(),4,"spirv_decoration_length");if(w[p+2]==33)pd::require(count==4&&(profile!=MGC_SHADER_PROFILE_NCNN_COMPAT||w[p+3]<16),4,"spirv_binding_limit");}
         if(op==5&&count>=3)names[w[p+1]]=spv_text(w.data()+p+2,count-2);
         if(op==6&&count>=4)members[w[p+1]].insert(w[p+2]);
         if(op==71&&count>=4&&(w[p+2]==1||w[p+2]==33||w[p+2]==34))decorations[w[p+1]][w[p+2]]=w[p+3];
@@ -74,7 +74,7 @@ void interface_check(Artifact &a,const pd::J &meta,uint32_t profile) {
     }
     pd::require(entry,4,"spirv_entry");
     std::set<uint32_t> claimed_caps;
-    for(auto &cap:meta.at("required_caps").arr()) {const auto&s=cap.str();size_t n=0;auto value=std::stoul(s,&n);pd::require(n==s.size()&&value<=UINT32_MAX&&std::to_string(value)==s&&claimed_caps.insert(uint32_t(value)).second,4,"capability_encoding");}
+    for(auto &cap:meta.at("required_caps").arr()) {const auto&s=cap.str();size_t n=0;unsigned long value=0;try{value=std::stoul(s,&n);}catch(const std::invalid_argument&){pd::require(false,4,"capability_encoding");}catch(const std::out_of_range&){pd::require(false,4,"capability_encoding");}pd::require(n==s.size()&&value<=UINT32_MAX&&std::to_string(value)==s&&claimed_caps.insert(uint32_t(value)).second,4,"capability_encoding");}
     pd::require(claimed_caps==a.capabilities,4,"spirv_capability_reflection_mismatch");
     auto &local=meta.at("layout_abi").at("local_size").arr();pd::require(local.size()==3,4,"local_size");
     for(int i=0;i<3;++i){pd::require(local[i].num()>0&&uint64_t(local[i].num())<=UINT32_MAX,4,"local_size");a.local[i]=uint32_t(local[i].num());}
@@ -82,7 +82,7 @@ void interface_check(Artifact &a,const pd::J &meta,uint32_t profile) {
     pd::require(meta.at("entry_point").str()=="main",3,"ncnn_entry_target");
     auto &bindings=meta.at("layout_abi").at("descriptor_sets").arr();pd::require(bindings.size()<=16,4,"ncnn_binding_limit");
     std::set<uint32_t> actual,claimed;
-    for(auto&[id,d]:decorations)if(d.count(33)){pd::require(d.count(34)&&d.at(34)==0,4,"ncnn_set");actual.insert(d.at(33));}
+    for(auto&[id,d]:decorations)if(d.count(33)){pd::require(d.at(33)<16&&d.count(34)&&d.at(34)==0,4,"ncnn_set");actual.insert(d.at(33));}
     for(auto &b:bindings){pd::require(b.number("set")==0&&b.number("count")==1,4,"ncnn_descriptor");claimed.insert(uint32_t(b.at("binding").num()));}
     pd::require(actual==claimed&&claimed.size()==bindings.size(),4,"descriptor_reflection");
     for(uint32_t i=0;i<bindings.size();++i)pd::require(claimed.count(i),4,"ncnn_binding_gap");
@@ -94,6 +94,28 @@ void interface_check(Artifact &a,const pd::J &meta,uint32_t profile) {
     }
     auto &spec=meta.at("layout_abi").at("specialization_constants").arr();std::set<int64_t> ids;
     for(auto &s:spec)ids.insert(s.at("id").num());for(size_t i=0;i<spec.size();++i)pd::require(ids.count(int64_t(i)),4,"ncnn_spec_gap");
+}
+bool valid_macro_name(const std::string &s) {
+    if(s.empty())return false;
+    auto alpha=[](unsigned char c){return (c>='A'&&c<='Z')||(c>='a'&&c<='z')||c=='_';};
+    auto alnum=[&](unsigned char c){return alpha(c)||(c>='0'&&c<='9');};
+    if(!alpha(static_cast<unsigned char>(s[0])))return false;
+    for(size_t i=1;i<s.size();++i)if(!alnum(static_cast<unsigned char>(s[i])))return false;
+    return true;
+}
+void validate_target_facts(const pd::J &tf) {
+    pd::keys(tf,{"provenance","maintenance4_enabled","support_fp16_storage","shader_int64","shader_int16","moltenvk","device_defines"});
+    const auto &prov=tf.at("provenance").str();
+    pd::require(prov=="synthetic"||prov=="captured",4,"target_facts_provenance");
+    for(auto k:{"maintenance4_enabled","support_fp16_storage","shader_int64","shader_int16","moltenvk"})
+        if(tf.has(k))(void)tf.at(k).boolean();
+    std::set<std::string> names;
+    for(const auto &d:tf.at("device_defines").arr()) {
+        pd::keys(d,{"name","token"});
+        const auto &n=d.at("name").str(),&v=d.at("token").str();
+        pd::require(valid_macro_name(n)&&names.insert(n).second,4,"device_macro_name");
+        pd::require(v.size()<=512&&v.find_first_of("\r\n#")==std::string::npos,4,"device_macro_token");
+    }
 }
 }
 #if MGC_HAVE_NCNN && NCNN_VULKAN
@@ -116,10 +138,23 @@ struct MgcShaderpack {
     }
 };
 namespace {
-Artifact *select(MgcShaderpack *pack,const MgcShaderArtifactRequest *input) {
-    MgcShaderArtifactRequest r{};pd::require(descriptor(input,r,offsetof(MgcShaderArtifactRequest,reserved)),4,"request_abi");
-    pd::require(!r.required_flags&&zero(r.reserved,sizeof(r.reserved))&&r.logical_shader_id&&r.logical_shader_id_length&&r.logical_shader_id_length<=256,4,"request_fields");
-    pd::require(!r.reserved_tail&&!r.reserved_tail2,4,"request_tail");
+MgcStatus validate_request(const MgcShaderArtifactRequest *input,MgcShaderArtifactRequest &r) {
+    if(!input)return MGC_INVALID_ARGUMENT;
+    if(!descriptor(input,r,offsetof(MgcShaderArtifactRequest,reserved)))return MGC_UNSUPPORTED_ABI;
+    const auto size=input->header.struct_size;
+    if((size>offsetof(MgcShaderArtifactRequest,effective_options_json)&&
+        size<offsetof(MgcShaderArtifactRequest,reserved_tail)+sizeof(r.reserved_tail))||
+       (size>offsetof(MgcShaderArtifactRequest,target_facts_json)&&
+        size<offsetof(MgcShaderArtifactRequest,reserved_tail2)+sizeof(r.reserved_tail2))||
+       (size>offsetof(MgcShaderArtifactRequest,target_facts_hash)&&
+        size<offsetof(MgcShaderArtifactRequest,target_facts_hash)+sizeof(r.target_facts_hash)))
+        return MGC_UNSUPPORTED_ABI;
+    if(r.required_flags)return MGC_UNSUPPORTED_ABI;
+    if(!zero(r.reserved,sizeof(r.reserved))||r.reserved_tail||r.reserved_tail2||
+       !r.logical_shader_id||!r.logical_shader_id_length||r.logical_shader_id_length>256)return MGC_INVALID_ARGUMENT;
+    return MGC_SUCCESS;
+}
+Artifact *select(MgcShaderpack *pack,const MgcShaderArtifactRequest &r) {
     std::string logical(r.logical_shader_id,r.logical_shader_id_length),variant=hex(r.variant_key),effective=hex(r.effective_options_hash);
     for(auto &a:pack->artifacts)if(a.logical==logical&&a.variant==variant&&a.effective==effective) {
         if(r.effective_options_json_length){pd::require(r.effective_options_json&&r.effective_options_json_length<=65536,4,"options_json_bound");std::string json(r.effective_options_json,r.effective_options_json_length);auto options=pd::Parser(json).parse();pd::require(a.options.object()&&pd::dump(options)==pd::dump(a.options)&&pd::hash(options)==a.effective,4,"options_binding");}
@@ -145,7 +180,7 @@ MgcStatus mgc_shaderpack_open(MgcDomain *domain,const MgcShaderpackDesc *input,M
         pd::require(m.at("schema_version").num()==1&&m.at("abi_version").number("major")==0&&m.at("abi_version").number("minor")>=1,4,"manifest_abi");
         pd::require(m.at("required_flags").arr().empty(),4,"required_flags");
         pd::require(m.at("profile_id").str()==(d.profile==1?"ncnn-compat":"native-vulkan"),4,"profile");
-        if(d.profile==1)pd::require(m.at("profile_version").str()=="20261020",4,"ncnn_profile_version");
+        pd::require(m.at("profile_version").str()==(d.profile==MGC_SHADER_PROFILE_NCNN_COMPAT?"20261020":"1"),4,"profile_version");
         const auto claimed=m.at("manifest_hash").str();pd::require(pd::valid_hash(claimed),4,"manifest_digest");m.obj().erase("manifest_hash");
         pd::require(pd::hash(m)==claimed&&(zero(d.manifest_hash.bytes,32)||hex(d.manifest_hash)==claimed),4,"manifest_hash");
         pd::require(pd::valid_hash(m.at("source_closure_hash").str())&&pd::valid_hash(m.at("toolchain_lock_hash").str()),4,"manifest_identity");
@@ -162,11 +197,12 @@ MgcStatus mgc_shaderpack_open(MgcDomain *domain,const MgcShaderpackDesc *input,M
                 pd::require(meta.has("effective_options")&&meta.has("target_facts")&&meta.has("target_facts_hash"),4,"partial_execution_binding");
                 a.options=meta.at("effective_options");a.facts=meta.at("target_facts");a.facts_hash=meta.at("target_facts_hash").str();
                 pd::require(a.options.object()&&a.facts.object()&&pd::valid_hash(a.facts_hash)&&pd::hash(a.options)==a.effective&&pd::hash(a.facts)==a.facts_hash,4,"execution_binding_hash");
+                validate_target_facts(a.facts);
             }
             a.layout=meta.at("layout_abi");interface_check(a,meta,d.profile);pack->artifacts.push_back(std::move(a));
         }
         pack->domain=domain;mgc_domain_retain(domain);*out=pack.release();return MGC_SUCCESS;
-    }catch(const std::bad_alloc&){return MGC_OUT_OF_MEMORY;}catch(const pd::Error &e){return e.code==3?MGC_UNSUPPORTED_CAPABILITY:MGC_ARTIFACT_MISMATCH;}catch(...){return MGC_ARTIFACT_MISMATCH;}
+    }catch(const std::bad_alloc&){return MGC_OUT_OF_MEMORY;}catch(const pd::Error &e){return e.code==3?MGC_UNSUPPORTED_CAPABILITY:MGC_ARTIFACT_MISMATCH;}catch(...){return MGC_INTERNAL_ERROR;}
 }
 void mgc_shaderpack_retain(MgcShaderpack *p){if(p)++p->refs;}
 void mgc_shaderpack_release(MgcShaderpack *p){if(p&&!--p->refs)delete p;}
@@ -174,11 +210,13 @@ MgcStatus mgc_shaderpack_domain_identity(MgcShaderpack *p,uint64_t *id,uint64_t 
 MgcStatus mgc_shaderpack_select(MgcShaderpack *p,const MgcShaderArtifactRequest *r,MgcShaderArtifactView *out){
     if(!p||!r||!out)return MGC_INVALID_ARGUMENT;
     if(out->header.abi_major!=MGC_ABI_MAJOR||out->header.struct_size<offsetof(MgcShaderArtifactView,reserved))return MGC_UNSUPPORTED_ABI;
+    MgcShaderArtifactRequest req{};
+    if(const MgcStatus rc=validate_request(r,req))return rc;
     const auto caller_size=out->header.struct_size;
-    try{auto*a=select(p,r);if(!a)return MGC_ARTIFACT_MISMATCH;
+    try{auto*a=select(p,req);if(!a)return MGC_ARTIFACT_MISMATCH;
         MgcShaderArtifactView v{};v.header=MGC_HEADER_INIT(MgcShaderArtifactView);v.header.struct_size=caller_size;v.spirv_words=a->words.data();v.spirv_size_bytes=a->words.size()*4;v.profile=p->profile;
         std::copy(a->local,a->local+3,v.local_size);unhex(a->digest,v.spirv_hash);std::memcpy(out,&v,std::min<size_t>(caller_size,sizeof(v)));return MGC_SUCCESS;
-    }catch(...){return MGC_ARTIFACT_MISMATCH;}
+    }catch(const std::bad_alloc&){return MGC_OUT_OF_MEMORY;}catch(const pd::Error &e){return e.code==3?MGC_UNSUPPORTED_CAPABILITY:MGC_ARTIFACT_MISMATCH;}catch(...){return MGC_INTERNAL_ERROR;}
 }
 }
 #if MGC_HAVE_NCNN && NCNN_VULKAN
@@ -195,8 +233,10 @@ MgcStatus ncnn_shaderpack_pipeline(MgcShaderpack *pack,const MgcShaderArtifactRe
                                   const std::vector<ncnn::vk_specialization_type> &specializations,ncnn::Pipeline **out){
     if(!pack||!out)return MGC_INVALID_ARGUMENT;*out=nullptr;
     if(pack->profile!=MGC_SHADER_PROFILE_NCNN_COMPAT)return MGC_UNSUPPORTED_CAPABILITY;
+    MgcShaderArtifactRequest req{};
+    if(const MgcStatus rc=validate_request(request,req))return rc;
     try{
-        auto*a=select(pack,request);if(!a)return MGC_ARTIFACT_MISMATCH;
+        auto*a=select(pack,req);if(!a)return MGC_ARTIFACT_MISMATCH;
         if(specializations.size()!=a->layout.at("specialization_constants").arr().size())return MGC_ARTIFACT_MISMATCH;
         std::string key=a->variant+":"+a->effective+":"+a->digest+":"+a->facts_hash+":"+private_sdk_fingerprint();
         if(!specializations.empty())key.append(reinterpret_cast<const char*>(specializations.data()),specializations.size()*sizeof(ncnn::vk_specialization_type));
@@ -213,7 +253,7 @@ MgcStatus ncnn_shaderpack_pipeline(MgcShaderpack *pack,const MgcShaderArtifactRe
             if(p->create(c.a->words.data(),c.a->words.size()*4,*c.spec))return MGC_UNSUPPORTED_CAPABILITY;
             *c.out=p.get();c.pack->pipelines.emplace(*c.key,std::move(p));return MGC_SUCCESS;
         },&ctx);
-    }catch(const std::bad_alloc&){return MGC_OUT_OF_MEMORY;}catch(const pd::Error &e){return e.code==3?MGC_UNSUPPORTED_CAPABILITY:MGC_ARTIFACT_MISMATCH;}catch(...){return MGC_ARTIFACT_MISMATCH;}
+    }catch(const std::bad_alloc&){return MGC_OUT_OF_MEMORY;}catch(const pd::Error &e){return e.code==3?MGC_UNSUPPORTED_CAPABILITY:MGC_ARTIFACT_MISMATCH;}catch(...){return MGC_INTERNAL_ERROR;}
 }
 }
 #endif

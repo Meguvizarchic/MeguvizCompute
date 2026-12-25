@@ -15,10 +15,6 @@ struct GpuOperationWork {
     ncnn::VkMat input,output,partial,calculated;
     ncnn::Mat upload,download,output_seed,summaries,statistics_upload;
     MgcStatisticsF32 statistics{};
-    std::unique_ptr<ncnn::Net> network;
-    std::unique_ptr<ncnn::VkTransfer> transfer;
-    std::unique_ptr<ncnn::Extractor> extractor;
-    alignas(4) unsigned char empty_model[4]{};
 
     explicit GpuOperationWork(MgcTicket *ticket):domain(ticket->domain),desc(ticket->desc) {
         mgc_domain_retain(domain);
@@ -30,7 +26,6 @@ struct GpuOperationWork {
         // commands before dropping this context. No lease callbacks run here.
         meguviz::with_ncnn_domain_cleanup(domain,[](void* p,const ncnn::VulkanDevice*) -> MgcStatus {
             auto& w=*static_cast<GpuOperationWork*>(p);
-            w.extractor.reset();w.transfer.reset();w.network.reset();
             w.input.release();w.output.release();w.partial.release();w.calculated.release();
             w.upload.release();w.download.release();w.output_seed.release();w.summaries.release();w.statistics_upload.release();
             return MGC_SUCCESS;
@@ -61,20 +56,6 @@ struct GpuOperationWork {
         count=uint32_t(input_bytes/4);groups=(count+255u)/256u;
         return MGC_SUCCESS;
     }
-    static MgcStatus retire_model(void* p,uint64_t wait_ns) {
-        auto& w=*static_cast<GpuOperationWork*>(p);
-        if(domain_is_lost(w.domain)){
-            service_device_loss(w.domain);
-            if(!device_loss_retired(w.domain))return MGC_BUSY;
-            if(w.transfer)w.transfer->retire_device_lost();
-            return MGC_SUCCESS;
-        }
-        if(!w.transfer||w.transfer->transfer_batches_retired())return MGC_SUCCESS;
-        w.transfer->wait_transfer_retirement(wait_ns);
-        if(w.transfer->last_submit_result()==VK_ERROR_DEVICE_LOST||w.transfer->last_wait_result()==VK_ERROR_DEVICE_LOST)
-            report_device_lost(w.domain);
-        return w.transfer->transfer_batches_retired()?MGC_SUCCESS:MGC_BUSY;
-    }
     MgcStatus prepare_input(meguviz::NcnnGpuScope& scope,const ncnn::Option& opt) {
         if(input_view>=0){
             if(!scope.views[size_t(input_view)].buffer)return MGC_UNSUPPORTED_CAPABILITY;
@@ -91,25 +72,6 @@ struct GpuOperationWork {
         if(output_view<0)return MGC_SUCCESS;
         if(!scope.views[size_t(output_view)].buffer)return MGC_UNSUPPORTED_CAPABILITY;
         output=gpu_slice(*scope.views[size_t(output_view)].buffer,int(desc.output->desc.byte_offset/4),int((bytes+3)/4));
-        return MGC_SUCCESS;
-    }
-    MgcStatus load_network(meguviz::NcnnGpuScope& scope,const ncnn::Option& opt) {
-        // Register the auxiliary owner BEFORE the model loader may submit.
-        scope.retire_aux=retire_model;scope.aux_context=this;
-        network=std::make_unique<ncnn::Net>();network->set_vulkan_device(scope.device);network->opt=opt;
-        if(network->load_param_mem("7767517\n2 2\nInput input 0 1 in0\nReLU relu 1 1 in0 out0\n"))return MGC_INTERNAL_ERROR;
-        transfer=std::make_unique<ncnn::VkTransfer>(scope.device);
-        if(!transfer->is_valid())return MGC_INTERNAL_ERROR;
-        const unsigned char* cursor=empty_model;
-        ncnn::DataReaderFromMemory reader(cursor,sizeof(empty_model));
-        if(network->load_model_with_transfer(reader,transfer.get(),100000000)){
-            if(transfer->last_submit_result()==VK_ERROR_DEVICE_LOST||transfer->last_wait_result()==VK_ERROR_DEVICE_LOST){report_device_lost(domain);return MGC_DEVICE_LOST;}
-            if(transfer->last_submit_result()==VK_ERROR_OUT_OF_HOST_MEMORY||transfer->last_submit_result()==VK_ERROR_OUT_OF_DEVICE_MEMORY||
-                transfer->last_wait_result()==VK_ERROR_OUT_OF_HOST_MEMORY||transfer->last_wait_result()==VK_ERROR_OUT_OF_DEVICE_MEMORY)return MGC_OUT_OF_MEMORY;
-            return MGC_INTERNAL_ERROR;
-        }
-        if(!network->opt.use_vulkan_compute||network->layers().size()!=2||!network->layers()[1]->support_vulkan)
-            return MGC_UNSUPPORTED_CAPABILITY;
         return MGC_SUCCESS;
     }
     static MgcStatus first_batch(void* p,meguviz::NcnnGpuScope& scope) {
@@ -229,5 +191,4 @@ MgcStatus run_gpu_operation_owned(MgcTicket *ticket) {
     if(work.stage==3){auto status=work.copy_download();if(status)return status;work.stage=4;}
     return MGC_SUCCESS;
 }
-MgcStatus run_gpu_kernel(MgcTicket *ticket){return run_gpu_operation_owned(ticket);}
 MgcStatus run_gpu_operation(MgcTicket *ticket){return run_gpu_operation_owned(ticket);}
