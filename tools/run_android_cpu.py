@@ -12,26 +12,75 @@ import hashlib
 import json
 import os
 import pathlib
+import platform
+import shutil
 import subprocess
 import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SDK = pathlib.Path(r'C:\Users\Administrator\AppData\Local\Android\Sdk')
-NDK = SDK/'ndk/30.0.16248370'
-CMAKE = SDK/'cmake/4.1.2/bin/cmake.exe'
-ADB = SDK/'platform-tools/adb.exe'
+
+
+def _ver_key(name):
+    return tuple(int(part) if part.isdigit() else 0 for part in name.replace('-', '.').split('.'))
+
+
+def detect_sdk():
+    for var in ('ANDROID_HOME', 'ANDROID_SDK_ROOT'):
+        if os.environ.get(var):
+            p = pathlib.Path(os.environ[var])
+            if p.is_dir():
+                return p
+    cands = [pathlib.Path('/opt/android-sdk'), pathlib.Path('/usr/local/lib/android/sdk'),
+             pathlib.Path.home() / 'Android/Sdk', pathlib.Path.home() / 'Library/Android/sdk']
+    if os.environ.get('LOCALAPPDATA'):
+        cands.append(pathlib.Path(os.environ['LOCALAPPDATA']) / 'Android/Sdk')
+    for cand in cands:
+        if cand.is_dir():
+            return cand
+    return pathlib.Path('/opt/android-sdk')
+
+
+def detect_ndk(sdk, allow_env=True):
+    if allow_env:
+        for var in ('MEGUVIZ_NDK_ROOT', 'ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT'):
+            if os.environ.get(var):
+                p = pathlib.Path(os.environ[var])
+                if p.is_dir():
+                    return p
+    pinned = sdk / 'ndk/30.0.16248370'
+    if pinned.is_dir():
+        return pinned
+    ndks = sorted((p for p in (sdk / 'ndk').glob('*') if p.is_dir()), key=lambda p: _ver_key(p.name)) if (sdk / 'ndk').is_dir() else []
+    return ndks[-1] if ndks else pinned
+
+
+def detect_tool(sdk, rel_subpath, name):
+    exe = name + ('.exe' if platform.system().lower() == 'windows' else '')
+    cand = sdk / rel_subpath / exe
+    if cand.is_file():
+        return cand
+    found = shutil.which(name)
+    return pathlib.Path(found) if found else cand
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', choices=['emulator-5700', 'emulator-5702', 'emulator-5732'], required=True)
+    parser.add_argument('--sdk', type=pathlib.Path)
+    parser.add_argument('--ndk', type=pathlib.Path)
+    parser.add_argument('--cmake', type=pathlib.Path)
+    parser.add_argument('--adb', type=pathlib.Path)
     args = parser.parse_args()
+    sdk = (args.sdk or detect_sdk()).resolve()
+    ndk = (args.ndk or detect_ndk(sdk, allow_env=(args.sdk is None))).resolve()
+    cmake = args.cmake or detect_tool(sdk, 'cmake/4.1.2/bin', 'cmake')
+    adb_exe = args.adb or detect_tool(sdk, 'platform-tools', 'adb')
     run_id = str(time.time_ns())
     out = ROOT/'build/reports'/('android-cpu-'+args.serial+'-'+run_id)
     out.mkdir(parents=True)
     env = os.environ.copy()
-    env['PATH'] = str(CMAKE.parent)+';'+env.get('PATH', '')
+    env['PATH'] = str(cmake.parent) + os.pathsep + env.get('PATH', '')
     records = []
 
     def run(name, argv):
@@ -45,8 +94,8 @@ def main():
             raise RuntimeError(str(path)+'\n'+path.read_text(errors='replace')[-10000:])
         return result.stdout.decode('utf-8', errors='replace')
 
-    adb = [ADB, '-s', args.serial]
-    run('devices', [ADB, 'devices', '-l'])
+    adb = [adb_exe, '-s', args.serial]
+    run('devices', [adb_exe, 'devices', '-l'])
     fingerprint = run('fingerprint', adb+['shell', 'getprop', 'ro.build.fingerprint']).strip()
     abi = run('abi', adb+['shell', 'getprop', 'ro.product.cpu.abilist']).strip()
     api = run('api', adb+['shell', 'getprop', 'ro.build.version.sdk']).strip()
@@ -63,15 +112,15 @@ def main():
     if '* ActiveInstrumentation' in instrumentation or 'instrumentation.watcher' in ps.lower():
         raise RuntimeError('parallel instrumentation detected')
     build = ROOT/'build/android-x86_64-api27'
-    configure = [CMAKE, '-S', ROOT, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-                 '-DCMAKE_TOOLCHAIN_FILE='+str(NDK/'build/cmake/android.toolchain.cmake'),
+    configure = [cmake, '-S', ROOT, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+                 '-DCMAKE_TOOLCHAIN_FILE='+str(ndk/'build/cmake/android.toolchain.cmake'),
                  '-DANDROID_ABI=x86_64', '-DANDROID_PLATFORM=android-27', '-DANDROID_STL=c++_static',
                  '-DMGC_WITH_NCNN=ON', '-DMGC_VULKAN=OFF', '-DMGC_NCNN_SOURCE='+str(ROOT.parent/'dependencies/ncnn-meguviz'),
                  '-DNCNN_AVX=OFF', '-DNCNN_AVX2=OFF', '-DNCNN_AVX512=OFF', '-DNCNN_XOP=OFF',
                  '-DNCNN_FMA=OFF', '-DNCNN_F16C=OFF', '-DNCNN_RUNTIME_CPU=OFF']
     run('configure', configure)
     tests = ['mgc_c_consumer', 'mgc_core_conformance', 'mgc_contract_tests', 'mgc_tensor_statistics', 'mgc_ncnn_c_graph', 'mgc_headless']
-    run('build', [CMAKE, '--build', build, '--parallel', '4', '--target']+tests)
+    run('build', [cmake, '--build', build, '--parallel', '4', '--target']+tests)
     remote = '/data/local/tmp/meguviz-01a1814c/run-'+run_id
     run('mkdir', adb+['shell', 'mkdir', '-p', remote])
     binaries = []
